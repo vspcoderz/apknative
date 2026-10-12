@@ -157,6 +157,93 @@ pub struct Object {
     pub value: Option<Value>,
 }
 
+/// One emitted Compose node.
+#[derive(Default)]
+pub struct Node {
+    /// Which kind of node this is, e.g. `LayoutNode`. Named from the
+    /// `Function0` factory, because no argument ever says so.
+    pub kind: String,
+    /// Properties set on the node, in the order they were set. Named from the
+    /// `Function2` setter passed to `Updater.set-impl`.
+    pub props: Vec<(String, String)>,
+    /// Indices into `Runtime::nodes`, in emission order.
+    pub children: Vec<usize>,
+}
+
+/// The readable name of a composable.
+///
+/// The generated implementation class is always `ComposableLambdaImpl`, which
+/// says nothing about which composable this is. The name lives in the enclosing
+/// class: `MainContentKt$MainContent$2` is `MainContent`. So take the first
+/// `$`-segment that is not one of the compiler's own scaffolding words.
+fn lambda_name(class: &str) -> String {
+    let tail = class.rsplit('.').next().unwrap_or(class);
+    // `MainKt$$ExternalSyntheticLambda8` names a lambda declared in `MainKt`, and
+    // the only readable thing about it is the file it came from. Take the facade
+    // and drop the `Kt` the Kotlin file-facade convention appends.
+    let facade = match tail.find('$') {
+        Some(i) => &tail[..i],
+        None => tail,
+    };
+    if !facade.is_empty() && facade != "ComposableLambdaImpl" {
+        return facade.strip_suffix("Kt").unwrap_or(facade).to_string();
+    }
+    for seg in tail.split('$') {
+        if !seg.is_empty()
+            && seg != "ComposableLambdaImpl"
+            && !matches!(seg, "invoke" | "inlined" | "lambda")
+            && seg.chars().next().map(|c| c.is_uppercase()).unwrap_or(false)
+        {
+            return seg.to_string();
+        }
+    }
+    class.rsplit('.').next().unwrap_or(class).to_string()
+}
+
+/// Set `APKNATIVE_TRACE_COMPOSABLE=1` to print every composable body entered and
+/// left, with depth. This is how the composition frontier is found: the last
+/// body entered before the tree stops is where it bailed.
+fn trace_composable() -> bool {
+    use std::sync::OnceLock;
+    static T: OnceLock<bool> = OnceLock::new();
+    *T.get_or_init(|| std::env::var_os("APKNATIVE_TRACE_COMPOSABLE").is_some())
+}
+
+/// Render the node tree as indented text, bounded so a deep composition cannot
+/// bury the output.
+fn render_tree(nodes: &[Node], idx: usize, depth: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    if out.len() > 200 {
+        return out;
+    }
+    let n = &nodes[idx];
+    let props = if n.props.is_empty() {
+        String::new()
+    } else {
+        format!(
+            " {{{}}}",
+            n.props
+                .iter()
+                .map(|(k, v)| {
+                    // Long values (a toString of a whole subtree) help nobody.
+                    let v = if v.chars().count() > 40 {
+                        format!("{}…", v.chars().take(40).collect::<String>())
+                    } else {
+                        v.clone()
+                    };
+                    format!("{k}={v}")
+                })
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    };
+    out.push(format!("{}{}{}", "  ".repeat(depth), n.kind, props));
+    for &c in &n.children {
+        out.extend(render_tree(nodes, c, depth + 1));
+    }
+    out
+}
+
 pub struct Runtime {
     /// Every DEX in the APK. A class hierarchy routinely spans files — in a
     /// real app the Activity lives in `classes2.dex` while its superclass is
@@ -171,10 +258,31 @@ pub struct Runtime {
     /// LifecycleOwner, SavedStateRegistryOwner and Context, so the locals
     /// that name those things resolve to it.
     pub activity: u32,
-    /// The emitted node tree, as a flat begin/end log. This is the UI: until
-    /// something records it, a composition runs to completion and leaves no
-    /// evidence it happened at all.
-    pub node_log: Vec<String>,
+    /// The emitted node tree, as a real tree. This is the UI: until something
+    /// records it, a composition runs to completion and leaves no evidence it
+    /// happened at all.
+    ///
+    /// The node kind does not arrive as an argument to `useNode` -- that method
+    /// is declared `useNode:()V` and takes none. It arrives as the `Function0`
+    /// factory from `ComposeUiNode$Companion.getConstructor()`, and the node's
+    /// properties arrive as the `Function2` setters handed to
+    /// `Updater.set-impl`. Both are singletons, so identity is the name.
+    pub nodes: Vec<Node>,
+    /// Stack of indices into `nodes` for the nodes currently open. A node is
+    /// open between its `createNode`/`useNode` and its `endNode`.
+    node_stack: Vec<usize>,
+    /// Heap ref of the `Function0` factory for the node currently being opened,
+    /// remembered between `getConstructor()` and `createNode()`.
+    pending_kind: u32,
+    /// Heap ref -> human name, for the singletons Compose identifies things by
+    /// object identity rather than by argument.
+    ///
+    /// `getConstructor()` and the `getSetX()` accessors each hand back one
+    /// shared object, and the call site passes that object straight into
+    /// `createNode` or `set-impl`. So the ref the call site holds *is* the
+    /// node kind or the property name, and mapping it once on first sight is
+    /// enough to name every node afterwards.
+    ref_names: HashMap<u32, String>,
     /// The recording Applier handed to Composer.getApplier().
     pub applier: u32,
     /// A synthetic Thread. Compose keys snapshots and slot tables off it.
@@ -200,7 +308,10 @@ impl Runtime {
             heap: Vec::new(),
             statics: HashMap::new(),
             activity: 0,
-            node_log: Vec::new(),
+            nodes: Vec::new(),
+            node_stack: Vec::new(),
+            pending_kind: 0,
+            ref_names: HashMap::new(),
             applier: 0,
             thread: 0,
             system_out: 0,
@@ -347,10 +458,9 @@ impl Runtime {
         if let Err(e) = &r {
             eprintln!("apknative: composable failed: {e}");
         }
-        if !self.node_log.is_empty() {
-            let nodes = self.node_log.iter().filter(|l| l.ends_with(">")).count();
-            eprintln!("apknative: emitted {nodes} nodes ({} events)", self.node_log.len());
-            for line in self.node_log.iter().take(80) {
+        if !self.nodes.is_empty() {
+            eprintln!("apknative: emitted {} nodes", self.nodes.len());
+            for line in render_tree(&self.nodes, 0, 0) {
                 eprintln!("  {line}");
             }
         }
@@ -381,6 +491,50 @@ impl Runtime {
         ))
     }
 
+    /// Name a singleton by its heap ref, learning it the first time it is seen.
+    ///
+    /// Compose hands out one shared object per node kind and per property
+    /// setter, and the call site passes that object straight through. So the
+    /// ref it holds is the identity, and recording the name against it on first
+    /// sight names every later use for free.
+    fn name_ref(&mut self, r: u32, name: &str) {
+        if r != 0 {
+            self.ref_names.entry(r).or_insert_with(|| name.to_string());
+        }
+    }
+
+    /// The name recorded for a singleton ref, if it has been seen.
+    fn ref_name(&self, r: u32) -> Option<&str> {
+        self.ref_names.get(&r).map(|s| s.as_str())
+    }
+
+    /// Open a node. Called from `createNode` and `useNode`, both of which mean
+    /// "a node starts here"; the difference is only where the kind came from.
+    fn node_open(&mut self, kind: &str) {
+        let idx = self.nodes.len();
+        self.nodes.push(Node {
+            kind: kind.to_string(),
+            ..Default::default()
+        });
+        match self.node_stack.last() {
+            Some(&parent) => self.nodes[parent].children.push(idx),
+            None => {}
+        }
+        self.node_stack.push(idx);
+    }
+
+    /// Close the innermost open node.
+    fn node_close(&mut self) {
+        self.node_stack.pop();
+    }
+
+    /// Record a property on the innermost open node.
+    fn node_prop(&mut self, name: &str, value: &str) {
+        if let Some(&idx) = self.node_stack.last() {
+            self.nodes[idx].props.push((name.to_string(), value.to_string()));
+        }
+    }
+
     /// Index of a field declared directly on a class, searched in one specific
     /// DEX.
     fn field_index_in(&self, dex_id: usize, class: TypeIdx, name: &str) -> Option<FieldIdx> {
@@ -398,34 +552,37 @@ impl Runtime {
     /// comes back null.
     ///
     /// Groups nest, so entering one saves the cursor and leaving restores it.
-    /// The class name of an allocated object. A type index only means
-    /// something alongside the DEX it came from.
-    /// How many nodes are currently open, taken from the indentation
-    /// already recorded rather than tracked separately.
-    fn open_nodes(&self) -> usize {
-        self.node_log
-            .iter()
-            .rev()
-            .take_while(|l| !l.contains("(end)"))
-            .filter(|l| {
-                !l.ends_with('>') && !l.ends_with('<') && !l.contains("(end)")
-            })
-            .count()
-    }
-
-    /// The class name of an allocated object. A type index only means
-    /// something alongside the DEX it came from.
-    fn object_class(&self, r: u32) -> String {
-        let Some(o) = self.heap.get(r as usize) else {
-            return "?".into();
-        };
-        if o.class_idx == NO_INDEX {
-            return "?".into();
+    /// Walk the chain of synthetic lambdas a composable's block is wrapped in,
+    /// until a class name that is not `$$ExternalSyntheticLambda*` turns up.
+    ///
+    /// Compose wraps a composable lambda more than once before it reaches
+    /// `composableLambdaInstance`, and the wrapper names say nothing. Bounded
+    /// because the chain is data, and a cycle in a heap of our own making would
+    /// otherwise hang the run.
+    fn unwrap_lambda_name(&self, mut r: u32) -> Option<String> {
+        for _ in 0..8 {
+            let o = self.obj(r)?;
+            let d = if o.dex < self.dexes.len() { o.dex } else { 0 };
+            let name = self.dexes[d].class_name(o.class_idx).to_string();
+            // A wrapper is either a synthetic lambda or another
+            // ComposableLambdaImpl, because Compose nests composables and each
+            // level is wrapped the same way. Neither names anything.
+            let is_wrapper = name.contains("ExternalSyntheticLambda")
+                || name.ends_with("ComposableLambdaImpl");
+            if !is_wrapper {
+                return Some(lambda_name(&name));
+            }
+            // One object field, which is the thing it wraps.
+            r = o.fields.values().next()?.as_ref();
+            if r == 0 {
+                return None;
+            }
         }
-        let dexid = if o.dex < self.dexes.len() { o.dex } else { 0 };
-        self.dexes[dexid].class_name(o.class_idx as TypeIdx).to_string()
+        None
     }
 
+    /// The class name of an allocated object. A type index only means
+    /// something alongside the DEX it came from.
     fn slot_push(&mut self, c: u32) {
         let idx = self.ensure_cell(c, "Landroidx/compose/runtime/Composer;");
         let cur = self.heap[idx as usize].value.clone().unwrap_or(Value::Int(0)).as_int();
@@ -869,7 +1026,59 @@ pub fn has_class(&self, name: &str) -> bool {
     ) -> Result<Value, String> {
         let saved = self.cur;
         self.cur = dex_id;
+
+        // Composable bodies are the frontier. Every composable is an
+        // `invoke(Composer, int)`, and `invoke-interface` dispatches straight
+        // here rather than through `exec`, so this is the only place that sees
+        // all of them. The last body entered before the tree stops is where the
+        // composition bailed.
+        let mid = &self.d().methods[method_idx as usize];
+        let is_composable = trace_composable()
+            && self.d().string(mid.name) == "invoke"
+            && {
+                let p: Vec<String> = self
+                    .d()
+                    .proto(mid.proto)
+                    .map(|p| {
+                        p.params
+                            .iter()
+                            .map(|&t| self.d().type_name(t).to_string())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                p.first().map(|s| s == "Landroidx/compose/runtime/Composer;").unwrap_or(false)
+            };
+        if is_composable {
+            // The object is typed as the interface, so its class name reads
+            // `ComposableLambdaImpl` for every composable. The name recorded
+            // when it was built -- from the `_block` it holds -- is the real one.
+            let who = args
+                .first()
+                .map(|v| v.as_ref())
+                .and_then(|r| {
+                    self.ref_name(r)
+                        .map(|s| s.to_string())
+                        .or_else(|| self.unwrap_lambda_name(r))
+                })
+                .unwrap_or_else(|| {
+                    let c = self.d().class_name(mid.class as TypeIdx).to_string();
+                    lambda_name(&c)
+                });
+            eprintln!(
+                "{}{}> nodes={}",
+                "  ".repeat(depth),
+                who,
+                self.node_stack.len()
+            );
+        }
+
         let r = self.exec_body(enc, method_idx, args, depth);
+        if is_composable {
+            match &r {
+                Ok(_) => eprintln!("{}< ok", "  ".repeat(depth)),
+                Err(e) => eprintln!("{}< ERR {e}", "  ".repeat(depth)),
+            }
+        }
         self.cur = saved;
         r
     }
@@ -1784,20 +1993,34 @@ fn arith(&self, op: u8, x: Value, y: Value, is_long: bool) -> Value {
             // lookup starting from it finds nothing to call.
             (
                 "androidx/compose/runtime/internal/ComposableLambdaKt",
-                "composableLambdaInstance" | "composableLambdaInstance$default",
+                "composableLambdaInstance"
+                | "composableLambdaInstance$default"
+                | "rememberComposableLambda"
+                | "rememberComposableLambda$default",
             ) => {
                 let (owner, ci) = self.composable_lambda_class();
                 let l = self.alloc(ci);
                 self.heap[l as usize].elems = Some(Vec::new());
-                // `_block` is the actual lambda, and it is the third argument:
-                // this is a static file-facade factory, so there is no receiver
-                // shifting the positions. Without it the generated invoke()
-                // calls null and the composable body never runs.
+                // `_block` is the actual lambda. For `composableLambdaInstance`
+                // it is the third argument -- a static file-facade factory, so
+                // no receiver shifts the positions. `rememberComposableLambda`
+                // carries a `Function2` instead, and its block is the second
+                // argument. Without one stored the generated invoke() calls
+                // null and the composable body never runs.
+                let block = args.get(2).cloned().or_else(|| args.get(1).cloned());
                 if let (Some(block), Some(fi)) = (
-                    args.get(2).cloned(),
+                    block.clone(),
                     self.field_index_in(owner, ci, "_block"),
                 ) {
                     self.heap[l as usize].fields.insert(fi, block);
+                }
+                // The object is typed as the interface, so its class name says
+                // nothing. The `_block` it holds names the composable.
+                if let Some(name) = block
+                    .map(|v| v.as_ref())
+                    .and_then(|b| self.unwrap_lambda_name(b))
+                {
+                    self.ref_names.insert(l, name);
                 }
                 Value::Ref(l)
             }
@@ -1877,45 +2100,127 @@ fn arith(&self, op: u8, x: Value, y: Value, is_long: bool) -> Value {
             // emitting a node"; without it a composition builds its theme and
             // its Surface and then quietly stops, having emitted nothing.
             ("androidx/compose/runtime/Composer", "getApplier") => Value::Ref(self.applier),
+            // The node kind, named by the factory object the call site is
+            // already holding. Read off `HintAnchorKt$hintAnchor$1$1$1` at
+            // 0x4beca:
+            //   ComposeUiNode$Companion.getConstructor() -> Function0
+            // where that Function0 news up a LayoutNode. One shared object per
+            // kind, so its identity is the kind.
+            (
+                "androidx/compose/ui/node/ComposeUiNode$Companion",
+                "getConstructor" | "getVirtualConstructor",
+            ) => {
+                // One stable object per kind, reused for every node. A fresh
+                // object per call would make identity useless, which is the
+                // whole mechanism: the call site holds this ref and hands it
+                // straight to `createNode`, or drops it entirely when
+                // `getInserting()` is false and `useNode()` takes the branch.
+                // So the ref has to be both stable and known *before* use.
+                let r = match self.services.get("__node_constructor") {
+                    Some(&r) => r,
+                    None => {
+                        let r = self.new_holder("Lkotlin/jvm/functions/Function0;");
+                        self.name_ref(r, "LayoutNode");
+                        self.services.insert("__node_constructor".into(), r);
+                        r
+                    }
+                };
+                self.pending_kind = r;
+                Value::Ref(r)
+            }
+            // The property setters, same story: one shared Function2 each, named
+            // by the field the accessor reads.
+            (
+                "androidx/compose/ui/node/ComposeUiNode$Companion",
+                "getSetMeasurePolicy"
+                | "getSetModifier"
+                | "getSetCompositeKeyHash"
+                | "getSetResolvedCompositionLocals"
+                | "getSetDensity"
+                | "getSetLayoutDirection"
+                | "getSetViewConfiguration"
+                | "getApplyOnDeactivatedNodeAssertion",
+            ) => {
+                // Same identity trick: one stable object per setter, named on
+                // creation, so `Updater.set-impl` can read the property name off
+                // the ref the call site passed.
+                let prop = name
+                    .trim_start_matches("getSet")
+                    .trim_start_matches("getApplyOn")
+                    .to_string();
+                let key = format!("__node_setter:{prop}");
+                let r = match self.services.get(&key) {
+                    Some(&r) => r,
+                    None => {
+                        let r = self.new_holder("Lkotlin/jvm/functions/Function2;");
+                        self.name_ref(r, &prop);
+                        self.services.insert(key, r);
+                        r
+                    }
+                };
+                Value::Ref(r)
+            }
+            // `useNode` takes no arguments and returns nothing -- it is
+            // declared `useNode:()V`. The old shim read args[1] for the node
+            // kind and so always logged "?". The kind comes from the Function0
+            // the call site fetched beforehand and held in a register.
             ("androidx/compose/runtime/Composer", "useNode" | "useNodeUnmodified") => {
-                let depth = self.open_nodes();
+                let kind = self
+                    .ref_name(self.pending_kind)
+                    .unwrap_or("LayoutNode")
+                    .to_string();
+                self.node_open(&kind);
+                Value::Void
+            }
+            // The other half of the same branch. `getInserting()` decides
+            // between these two; both mean "a node starts here".
+            ("androidx/compose/runtime/Composer", "createNode") => {
                 let kind = args
                     .get(1)
-                    .map(|v| self.object_class(v.as_ref()))
-                    .unwrap_or_else(|| "?".into());
-                let short = kind.rsplit('/').next().unwrap_or("?").to_string();
-                self.node_log
-                    .push(format!("{}{short}", "  ".repeat(depth)));
+                    .map(|v| v.as_ref())
+                    .and_then(|r| self.ref_name(r).map(|s| s.to_string()))
+                    .unwrap_or_else(|| {
+                        self.ref_name(self.pending_kind)
+                            .unwrap_or("LayoutNode")
+                            .to_string()
+                    });
+                self.node_open(&kind);
                 Value::Void
             }
-            ("androidx/compose/runtime/Composer", "startReusableNode") => {
-                let depth = self.open_nodes();
-                self.node_log.push(format!("{}(reusable", "  ".repeat(depth)));
-                Value::Void
-            }
+            // The composition is inserting, not reusing: there is no node to
+            // reuse yet, and reporting false sends `useNode()` down a path that
+            // expects a slot we never wrote.
+            ("androidx/compose/runtime/Composer", "getInserting") => Value::Int(1),
+            ("androidx/compose/runtime/Composer", "startReusableNode") => Value::Void,
             ("androidx/compose/runtime/Composer", "endNode") => {
-                let depth = self.open_nodes();
-                self.node_log.push(format!("{}(end)", "  ".repeat(depth)));
+                self.node_close();
                 Value::Void
             }
+            // The node payload. `Updater.set-impl` is where a node's properties
+            // actually land -- measured from the bytecode at 0x3aa5b0:
+            //   updateRememberedValue(value); apply(value, setter)
+            // The `Function2` is the setter, so its identity names the property.
+            ("androidx/compose/runtime/Updater", "set-impl") => {
+                if let (Some(v), Some(s)) = (args.get(1), args.get(2)) {
+                    let prop = self
+                        .ref_name(s.as_ref())
+                        .unwrap_or("property")
+                        .to_string();
+                    let rendered = self.describe(v);
+                    self.node_prop(&prop, &rendered);
+                }
+                Value::Void
+            }
+            ("androidx/compose/runtime/Updater", "constructor-impl" | "init-impl") => {
+                args.first().cloned().unwrap_or(Value::Ref(0))
+            }
+            ("androidx/compose/runtime/Updater", "reconcile-impl") => Value::Void,
             // Applier is how the Composer is told what was emitted. The base
             // class throws invalidApplier() from beginNode, which is how a
             // composition dies once it actually reaches a node -- so the
             // default applier has to exist and record.
-            ("androidx/compose/runtime/Applier", "beginNode") => {
-                let depth = self.node_log.iter().filter(|l| l.ends_with(">")).count();
-                let pad = "  ".repeat(depth);
-                self.node_log.push(format!("{pad}>"));
-                Value::Void
-            }
-            ("androidx/compose/runtime/Applier", "endNode") => {
-                if self.node_log.last().map(|l| l.ends_with(">")) == Some(true) {
-                    self.node_log.pop();
-                }
-                let depth = self.node_log.iter().filter(|l| l.ends_with(">")).count();
-                self.node_log.push(format!("{}<", "  ".repeat(depth)));
-                Value::Void
-            }
+            ("androidx/compose/runtime/Applier", "beginNode") => Value::Void,
+            ("androidx/compose/runtime/Applier", "endNode") => Value::Void,
             // The rest of Applier is the mutation protocol. Nothing mutates
             // the tree here -- this is one composition, recorded once.
             _ if class == "androidx/compose/runtime/Applier" => Value::Void,
