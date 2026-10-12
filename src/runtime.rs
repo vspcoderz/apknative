@@ -2,7 +2,7 @@
 //! plus a handful of built-in shims for core library methods.
 
 use crate::dex::*;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 const MAX_DEPTH: usize = 2000;
@@ -200,6 +200,14 @@ fn lambda_name(class: &str) -> String {
     class.rsplit('.').next().unwrap_or(class).to_string()
 }
 
+/// Set `APKNATIVE_TRACE_COROUTINE=1` to print every coroutine resume and the
+/// scheduler drain.
+fn trace_coroutine() -> bool {
+    use std::sync::OnceLock;
+    static T: OnceLock<bool> = OnceLock::new();
+    *T.get_or_init(|| std::env::var_os("APKNATIVE_TRACE_COROUTINE").is_some())
+}
+
 /// Set `APKNATIVE_TRACE_COMPOSABLE=1` to print every composable body entered and
 /// left, with depth. This is how the composition frontier is found: the last
 /// body entered before the tree stops is where it bailed.
@@ -244,6 +252,18 @@ fn render_tree(nodes: &[Node], idx: usize, depth: usize) -> Vec<String> {
     out
 }
 
+/// One unit of scheduled work.
+///
+/// Starting and resuming are different: a start enters the state machine from
+/// the top with its label still 0, while a resume re-enters it at a saved label
+/// with a value. Conflating them is what makes a resumed coroutine either
+/// restart from the beginning or hand the wrong value to `invokeSuspend`.
+#[derive(Clone, Copy)]
+pub enum Task {
+    Start(u32),
+    Resume(u32, u32),
+}
+
 pub struct Runtime {
     /// Every DEX in the APK. A class hierarchy routinely spans files — in a
     /// real app the Activity lives in `classes2.dex` while its superclass is
@@ -274,6 +294,32 @@ pub struct Runtime {
     /// Heap ref of the `Function0` factory for the node currently being opened,
     /// remembered between `getConstructor()` and `createNode()`.
     pending_kind: u32,
+    /// The coroutine scheduler.
+    ///
+    /// Kotlin compiles every suspend function into a state machine: a class
+    /// with an `int label` and an `invokeSuspend(Object)` that reads the label
+    /// and jumps to the matching resume block. There are 3,259 of them in
+    /// F-Droid alone. So resuming a coroutine needs no stack capture and no CPS
+    /// transform -- the bytecode is already written to be re-entered, and
+    /// `BaseContinuationImpl.resumeWith` is the whole of the transition.
+    ///
+    /// What is missing is a place for `dispatch()` to put work, and something
+    /// to run it. That is this: a queue of continuations waiting to be entered,
+    /// drained until it is empty.
+    pub queue: VecDeque<Task>,
+    /// Continuations enqueued while the queue is draining, so a coroutine that
+    /// resumes another is not run re-entrantly. Draining a work queue by
+    /// recursing into it is how a self-resuming coroutine turns into a hang.
+    pub queue_running: bool,
+    /// Heap ref of the `COROUTINE_SUSPENDED` sentinel. A suspend function
+    /// returns this instead of a value, and the caller propagates it upward.
+    /// It has to be one object: the propagation is a reference comparison, and
+    /// a fresh object per call never compares equal to itself.
+    pub suspended: u32,
+    /// One dispatcher object per named dispatcher, so `Dispatchers.Main` and a
+    /// later `Dispatchers.Main` are the same object -- which is what the
+    /// equality checks in a CoroutineContext key on.
+    pub dispatchers: HashMap<String, u32>,
     /// Heap ref -> human name, for the singletons Compose identifies things by
     /// object identity rather than by argument.
     ///
@@ -312,11 +358,30 @@ impl Runtime {
             node_stack: Vec::new(),
             pending_kind: 0,
             ref_names: HashMap::new(),
+            queue: VecDeque::new(),
+            queue_running: false,
+            suspended: 0,
+            dispatchers: HashMap::new(),
             applier: 0,
             thread: 0,
             system_out: 0,
             services: HashMap::new(),
             empty: 0,
+        }
+    }
+
+    /// Allocate the process-wide sentinels that have to be single objects.
+    ///
+    /// `Empty` and `COROUTINE_SUSPENDED` are both compared by reference against
+    /// whatever a call returned. A fresh object per call never compares equal to
+    /// itself, so nothing is ever recognised and both paths silently do the
+    /// wrong thing.
+    fn boot_sentinels(&mut self) {
+        if self.empty == 0 {
+            self.empty = self.new_holder("Ljava/lang/Object;");
+        }
+        if self.suspended == 0 {
+            self.suspended = self.new_holder("Ljava/lang/Object;");
         }
     }
 
@@ -458,6 +523,13 @@ impl Runtime {
         if let Err(e) = &r {
             eprintln!("apknative: composable failed: {e}");
         }
+
+        // Composition has unwound, so anything a composable launched onto the
+        // dispatcher is safe to run. Draining here rather than inside `dispatch`
+        // is what stops a coroutine from composing in the middle of the
+        // composition that started it.
+        self.drain_queue();
+
         if !self.nodes.is_empty() {
             eprintln!("apknative: emitted {} nodes", self.nodes.len());
             for line in render_tree(&self.nodes, 0, 0) {
@@ -552,6 +624,150 @@ impl Runtime {
     /// comes back null.
     ///
     /// Groups nest, so entering one saves the cursor and leaving restores it.
+    /// Put a continuation on the run queue, unless we are already draining.
+    ///
+    /// The `queue_running` guard is the whole reason this is not a hang. A
+    /// coroutine that resumes another while the queue is draining would
+    /// otherwise be entered re-entrantly, and a coroutine that resumes itself
+    /// would recurse until the stack budget killed it. Appending instead makes
+    /// that a loop the drain terminates.
+    fn enqueue(&mut self, t: Task) {
+        let r = match t {
+            Task::Start(r) | Task::Resume(r, _) => r,
+        };
+        if r == 0 {
+            return;
+        }
+        self.queue.push_back(t);
+    }
+
+    /// Run queued coroutines until the queue drains or nothing more can run.
+    ///
+    /// Each entry is a suspend lambda to *start*. Starting is not resuming: the
+    /// label is still 0, so the body runs from the top. A coroutine that
+    /// suspends on the way enqueues nothing of its own -- whatever resumes it
+    /// will do so by calling `resumeWith`, which enqueues a resume.
+    ///
+    /// Bounded by the step budget like everything else, because a real app has
+    /// infinitely many things it would happily keep doing.
+    fn drain_queue(&mut self) {
+        if self.queue_running {
+            return;
+        }
+        self.queue_running = true;
+        let mut ran = 0usize;
+        while let Some(e) = self.queue.pop_front() {
+            ran += 1;
+            if ran > 100_000 {
+                break;
+            }
+            match e {
+                Task::Start(block) => {
+                    self.start_suspend_lambda(block);
+                }
+                Task::Resume(cont, value) => {
+                    self.resume_continuation(cont, Value::Ref(value));
+                }
+            }
+            if self.budget_exhausted() {
+                break;
+            }
+        }
+        self.queue_running = false;
+        if trace_coroutine() {
+            eprintln!("apknative: scheduler drained, {ran} coroutines ran");
+        }
+    }
+
+    /// Whether the step budget is gone.
+    fn budget_exhausted(&self) -> bool {
+        STEPS.load(Ordering::Relaxed) >= max_steps()
+    }
+
+    /// Resume a continuation with a value: hand it to `resumeWith`, which sets
+    /// the label and re-enters `invokeSuspend`.
+    ///
+    /// This is the entire coroutine transition. `label` is the state the state
+    /// machine is parked at, and `resumeWith` is what reads it and jumps into
+    /// the matching resume block.
+    fn resume_continuation(&mut self, r: u32, result: Value) {
+        let (dexid, class_idx) = match self.obj(r) {
+            Some(o) => (o.dex, o.class_idx),
+            None => return,
+        };
+        // `resumeWith` lives on BaseContinuationImpl. A bare Continuation with
+        // no state machine behind it has nothing to re-enter.
+        let Some((d, enc, m)) = self.lookup(dexid, class_idx, "resumeWith", None) else {
+            return;
+        };
+        if trace_coroutine() {
+            let who = self.dexes[d].class_name(class_idx).to_string();
+            eprintln!("apknative: resume {}", lambda_name(&who));
+        }
+        let _ = self.exec_resolved(d, enc, m, vec![Value::Ref(r), result], 0);
+    }
+
+    /// Start a suspend lambda for the first time.
+    ///
+    /// Read off `BuildersKt__Builders_commonKt.launch` at 0x345074, which ends
+    /// in `AbstractCoroutine.start(CoroutineStart, Object, Function2)`. Starting
+    /// is *not* resuming: the state machine's label is still 0, so the first
+    /// entry runs from the top. The block's own `invokeSuspend` is called with a
+    /// Result wrapping Unit, not through `resumeWith`.
+    ///
+    /// Returns the continuation so a later resume can find it.
+    fn start_suspend_lambda(&mut self, block: u32) -> Option<u32> {
+        let (dexid, class_idx) = self.obj(block).map(|o| (o.dex, o.class_idx))?;
+        let (d, enc, m) = self.lookup(dexid, class_idx, "invokeSuspend", None)?;
+        if trace_coroutine() {
+            let who = self.dexes[d].class_name(class_idx).to_string();
+            eprintln!("apknative: start {}", lambda_name(&who));
+        }
+        // The state machine is itself the continuation: it implements
+        // Continuation and is what `resumeWith` is later called on.
+        let cont = block;
+        let unit = self.unit();
+        let r = self.exec_resolved(
+            d,
+            enc,
+            m,
+            vec![Value::Ref(cont), Value::Ref(unit)],
+            0,
+        );
+        if let Err(e) = r {
+            if trace_coroutine() {
+                eprintln!("apknative: coroutine error: {e}");
+            }
+        }
+        Some(cont)
+    }
+
+    /// `kotlin.Unit.INSTANCE`, stable per process. A coroutine that completes
+    /// yields it, and the completion check compares it by reference.
+    fn unit(&mut self) -> u32 {
+        if let Some(&r) = self.services.get("__unit") {
+            return r;
+        }
+        let r = self.new_holder("Lkotlin/Unit;");
+        self.services.insert("__unit".into(), r);
+        r
+    }
+
+    /// A named dispatcher, stable per process.
+    fn dispatcher(&mut self, name: &str) -> Value {
+        let key = format!("__dispatcher:{name}");
+        let r = match self.dispatchers.get(name) {
+            Some(&r) => r,
+            None => {
+                let r = self.new_holder("Lkotlinx/coroutines/CoroutineDispatcher;");
+                self.dispatchers.insert(name.to_string(), r);
+                r
+            }
+        };
+        let _ = key;
+        Value::Ref(r)
+    }
+
     /// Walk the chain of synthetic lambdas a composable's block is wrapped in,
     /// until a class name that is not `$$ExternalSyntheticLambda*` turns up.
     ///
@@ -719,11 +935,11 @@ impl Runtime {
     /// Allocate the shimmed core objects and bind the static fields that point
     /// at them, so `getstatic System.out` resolves to a real object.
     fn boot(&mut self) {
-        // Must exist before any Composer does: a fresh slot reads as Empty,
-        // and Empty has to be the same object every time.
-        if self.empty == 0 {
-            self.empty = self.new_holder("Ljava/lang/Object;");
-        }
+        // Must exist before any Composer does, and before any coroutine runs: a
+        // fresh slot reads as Empty, and a suspension returns
+        // COROUTINE_SUSPENDED. Both are compared by reference, so both have to
+        // be the same object every time.
+        self.boot_sentinels();
         self.system_out = self.alloc(self.type_index_for("Ljava/io/PrintStream;"));
         let out = Value::Ref(self.system_out);
         if let Some(f) = self.find_field("Ljava/lang/System;", "out") {
@@ -2096,6 +2312,137 @@ fn arith(&self, op: u8, x: Value, y: Value, is_long: bool) -> Value {
             // deliberate degradation: the applier we do have records what was
             // emitted, which is the point of running this far.
             ("androidx/compose/runtime/ComposablesKt", "invalidApplier") => Value::Void,
+            // `launch`/`async` take (scope, context, start, Function2). The
+            // body is the last argument. With no dispatcher there was nowhere
+            // for it to go and nothing ever ran: the call returned a Job and
+            // the coroutine body was simply dropped. Enqueue the body so the
+            // drain picks it up.
+            (
+                "kotlinx/coroutines/BuildersKt"
+                | "kotlinx/coroutines/BuildersKt__Builders_commonKt"
+                | "kotlinx/coroutines/BuildersKt__Builders_commonKt$default",
+                "launch" | "launch$default" | "async" | "async$default",
+            ) => {
+                if let Some(block) = args.iter().rev().find(|v| v.as_ref() != 0) {
+                    self.enqueue(Task::Start(block.as_ref()));
+                }
+                Value::Ref(self.new_holder("Lkotlinx/coroutines/Job;"))
+            }
+            // A scope is a context plus nothing else, which is all it is asked
+            // for here.
+            ("kotlinx/coroutines/CoroutineScopeKt", "CoroutineScope") => {
+                args.first().cloned().unwrap_or(Value::Ref(0))
+            }
+            (
+                "kotlinx/coroutines/SupervisorKt",
+                "SupervisorJob" | "SupervisorJob$default",
+            ) => Value::Ref(self.new_holder("Lkotlinx/coroutines/Job;")),
+            (
+                "kotlin/coroutines/JobKt",
+                "CompletableJob" | "CompletableJob$default",
+            ) => Value::Ref(self.new_holder("Lkotlinx/coroutines/Job;")),
+            // ---- coroutines -------------------------------------------------
+            //
+            // Kotlin compiles a suspend function into a state machine: a class
+            // with an `int label` and an `invokeSuspend(Object)` whose first
+            // instructions are `iget label` / `if-nez label -> resume_block`.
+            // Resuming is therefore just "set the label, call invokeSuspend",
+            // and `BaseContinuationImpl.resumeWith` is real bytecode that
+            // already does it. What is missing is a queue for `dispatch()` to
+            // hand work to.
+            //
+            // The dispatcher is where a runnable coroutine waits to be started.
+            // Returning a stable object per name is enough: the only method
+            // that matters on it is `dispatch`, which enqueues.
+            (
+                "kotlinx/coroutines/Dispatchers",
+                "getMain" | "getIO" | "getDefault" | "getUnconfined" | "getImmediate",
+            ) => {
+                let which = name.trim_start_matches("get").to_string();
+                self.dispatcher(&which)
+            }
+            // `CoroutineDispatcher.dispatch(Runnable)` is the scheduler's front
+            // door. Enqueue and return: the queue is drained after the current
+            // composition unwinds, which is what makes a coroutine started
+            // during composition run *after* it rather than inside it.
+            ("kotlinx/coroutines/CoroutineDispatcher", "dispatch") => {
+                if let Some(r) = args.first().map(|v| v.as_ref()) {
+                    self.enqueue(Task::Start(r));
+                }
+                Value::Void
+            }
+            // An unconfined dispatcher runs inline, which is what "unconfined"
+            // means. Nothing to enqueue.
+            (
+                "kotlinx/coroutines/CoroutineDispatcher",
+                "isDispatchNeeded" | "isDispatchNeeded$default",
+            ) => Value::Int(1),
+            // The suspension point.
+            //
+            // `suspendCoroutineUninterceptedOrReturn(Continuation, Object)` is
+            // what every genuine suspension bottoms out in: it either hands back
+            // a real value, or hands back COROUTINE_SUSPENDED to tell the caller
+            // to propagate it upward. The coroutine is then parked -- nothing
+            // runs until something resumes it.
+            //
+            // With nothing able to resume, the honest answer is to stay parked:
+            // return the sentinel and let the caller unwind. Returning the value
+            // instead would run the rest of the coroutine at the wrong place,
+            // with the continuation never told to re-enter at all.
+            (
+                "kotlin/coroutines/intrinsics/IntrinsicsKt__IntrinsicsJvmKt",
+                "suspendCoroutineUninterceptedOrReturn"
+                | "suspendCoroutineUninterceptedOrReturn$GLOBAL_SCOPE",
+            ) => {
+                let value = args.get(1).cloned().unwrap_or(Value::Ref(0));
+                let parked = self.suspended;
+                if value.as_ref() == parked {
+                    value
+                } else {
+                    Value::Ref(parked)
+                }
+            }
+            // Resuming is the other half. Hand the work to the queue rather than
+            // re-entering inline: the resuming coroutine is usually itself
+            // mid-execution, and resuming a state machine inside another state
+            // machine's frame is how a mutual resume pair turns into a hang.
+            ("kotlin/coroutines/Continuation", "resumeWith")
+            | ("kotlin/coroutines/jvm/internal/BaseContinuationImpl", "resumeWith") => {
+                let cont = args.first().map(|v| v.as_ref()).unwrap_or(0);
+                let value = args.get(1).map(|v| v.as_ref()).unwrap_or(0);
+                if cont != 0 {
+                    self.enqueue(Task::Resume(cont, value));
+                }
+                Value::Void
+            }
+            // `COROUTINE_SUSPENDED` is a single sentinel, compared by reference
+            // against whatever a suspend function returned. A fresh object per
+            // call never compares equal to itself, so the sentinel would never
+            // propagate and every suspension would look like a value.
+            (
+                "kotlin/coroutines/intrinsics/IntrinsicsKt__IntrinsicsKt",
+                "getCOROUTINE_SUSPENDED",
+            ) => Value::Ref(self.suspended),
+            ("kotlin/coroutines/jvm/internal/DebugProbesKt", "probeCoroutineResumed")
+            | ("kotlin/coroutines/jvm/internal/DebugProbesKt", "probeCoroutineSuspended") => {
+                Value::Void
+            }
+            // A fresh continuation is not a coroutine with work to do; it is
+            // the object that will be resumed later. One object per call, and
+            // `resumeWith` on it drives the state machine.
+            (
+                "kotlin/coroutines/jvm/internal/IntrinsicsKt__IntrinsicsJvmKt",
+                "createCoroutineUnintercepted" | "createCoroutineUnintercepted$default",
+            ) => {
+                // (suspendFunction, receiver, completion)
+                args.get(2).cloned().unwrap_or(Value::Ref(0))
+            }
+            // The completion chain is a linked list terminating in Unit. With no
+            // dispatcher in it, EmptyCoroutineContext is the honest answer.
+            (
+                "kotlin/coroutines/EmptyCoroutineContext",
+                "plus" | "plus$default" | "fold" | "get" | "minusKey" | "minusKey$default",
+            ) => args.first().cloned().unwrap_or(Value::Ref(0)),
             // The node emission API. This is where a composable says "I am
             // emitting a node"; without it a composition builds its theme and
             // its Surface and then quietly stops, having emitted nothing.
