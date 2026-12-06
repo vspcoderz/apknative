@@ -4,8 +4,8 @@
 # For each test class: compile with javac, dex with Google's d8, run once on the
 # real JVM (the reference answer) and once under apknative, then diff.
 #
-# Paths are derived from this script's location so it works both on the laptop
-# and on the VPS. Override the d8 jar with APKNATIVE_D8 if it lives elsewhere.
+# Paths are derived from this script's location so it works from anywhere.
+# Override the d8 jar with APKNATIVE_D8 if it lives elsewhere.
 
 set -u
 

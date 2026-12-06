@@ -31,8 +31,12 @@ apknative verify app.apk           # static-check all bytecode
 | Android framework shims | partial |
 
 A Compose app's screen composable now runs to completion without throwing.
-F-Droid's `MainContent` executes; it emits into a Composer that records
-nothing, so there is no tree to draw yet. See `PLAN.md` for the stages.
+F-Droid's `MainContent` executes and emits a real (small) node tree — four
+nested `LayoutNode`s with measure-policy and modifier properties — but no
+measure/layout/raster exists yet, so there are still no pixels. Cross-DEX
+resolution (by defining class, not first reference), `<clinit>` on first
+active use, field identity by `class:name`, and wide-argument normalization
+are what got it there. See `PLAN.md` for the stages.
 
 The test suite compiles Java, dexes it with Google's own `d8`, runs each program
 on the real JVM and on `apknative`, and diffs the output. All five cases are
@@ -60,6 +64,14 @@ no main(); launching Activity: org.fdroid.MainActivity
 (3 DEX files loaded)
 apknative: instantiating org.fdroid.MainActivity
 --- program output ---
+No SLF4J providers were found.
+Defaulting to no-operation (NOP) logger implementation
+See https://www.slf4j.org/codes.html#noProviders for further details.
+apknative: emitted 4 nodes
+  LayoutNode {MeasurePolicy=object#5042, ResolvedCompositionLocals=object#5067, CompositeKeyHash=0, Modifier=object#5020}
+    LayoutNode {property=object#5187}
+      LayoutNode {MeasurePolicy=object#5056, ResolvedCompositionLocals=object#5067, Modifier=object#5234}
+        LayoutNode {MeasurePolicy=object#5056, ResolvedCompositionLocals=object#5067, Modifier=object#5335}
 --- end ---
 ```
 
@@ -128,16 +140,15 @@ Local:
 
 ```sh
 cargo build --release
-./testdata/run_tests.sh
+./testdata/run_tests.sh        # JVM-parity suite (needs javac + a d8 jar)
+./testdata/run_apk_test.sh     # end-to-end Activity launch through an APK
 ```
 
-On the VPS (key-only SSH; no password is stored):
+The d8 jar defaults to `~/android-tools/r8.jar`; point `APKNATIVE_D8` at it if
+it lives elsewhere (download a `r8-<version>.jar` from Google's maven
+`com/android/tools` artifact and it doubles as the d8 runner.
+`java -cp r8.jar com.android.tools.r8.D8 ...`).
 
-```sh
-./vps.sh build     # sync + cargo build --release
-./vps.sh test      # sync + regression suite
-./vps.sh fetch     # pull the release binary back
-```
 
 ## Validation
 

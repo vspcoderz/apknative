@@ -2,7 +2,7 @@
 //! plus a handful of built-in shims for core library methods.
 
 use crate::dex::*;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 const MAX_DEPTH: usize = 2000;
@@ -141,6 +141,7 @@ impl Value {
     }
 }
 
+#[derive(Clone)]
 pub struct Object {
     /// Which DEX `class_idx` is an index into. A type index means nothing
     /// outside its own file, so resolving a method on an object needs both
@@ -148,7 +149,11 @@ pub struct Object {
     /// running, which is not necessarily the one calling it now.
     pub dex: usize,
     pub class_idx: TypeIdx,
-    pub fields: HashMap<FieldIdx, Value>,
+    /// Instance fields keyed by `class:name` for the same reason statics are:
+    /// a field index in classes2.dex names a different field in classes.dex,
+    /// and a ScatterMap built in one file then read in another loses its
+    /// capacity/mask and probes forever.
+    pub fields: HashMap<String, Value>,
     pub string: Option<String>,
     pub elems: Option<Vec<Value>>,
     /// For `java.lang.Class` instances: the type this Class represents.
@@ -206,6 +211,35 @@ fn trace_coroutine() -> bool {
     use std::sync::OnceLock;
     static T: OnceLock<bool> = OnceLock::new();
     *T.get_or_init(|| std::env::var_os("APKNATIVE_TRACE_COROUTINE").is_some())
+}
+
+/// Set `APKNATIVE_TRACE_METHOD=regex` to print every method entered whose
+/// class.method matches. This is how a frontier inside a single large method is
+/// located: `Main` is 685 instructions, and which call it dies on is a question
+/// the bytecode answers and guessing does not.
+fn trace_method_match() -> Option<&'static regex_lite::Regex> {
+    use std::sync::OnceLock;
+    static T: OnceLock<Option<regex_lite::Regex>> = OnceLock::new();
+    T.get_or_init(|| {
+        std::env::var("APKNATIVE_TRACE_METHOD")
+            .ok()
+            .and_then(|p| regex_lite::Regex::new(&p).ok())
+    })
+    .as_ref()
+}
+
+/// A deliberately tiny substring matcher, so this does not pull a regex engine
+/// in as a dependency. Treats the pattern as a literal.
+mod regex_lite {
+    pub struct Regex(String);
+    impl Regex {
+        pub fn new(p: &str) -> Result<Regex, ()> {
+            Ok(Regex(p.to_string()))
+        }
+        pub fn is_match(&self, s: &str) -> bool {
+            s.contains(&self.0)
+        }
+    }
 }
 
 /// Set `APKNATIVE_TRACE_COMPOSABLE=1` to print every composable body entered and
@@ -273,7 +307,16 @@ pub struct Runtime {
     /// indices are only meaningful relative to their own file.
     cur: usize,
     pub heap: Vec<Object>,
-    pub statics: HashMap<FieldIdx, Value>,
+    /// Static fields keyed by `class:name`, not by field index: an index is
+    /// only meaningful in its own DEX, so the same field referenced from two
+    /// files must still land on one slot.
+    pub statics: HashMap<String, Value>,
+    /// Classes whose `<clinit>` has run (or been found absent), and those
+    /// currently running it. Without this no static initializer ever ran:
+    /// enum constants had no ordinals and Kotlin `INSTANCE` singletons were
+    /// always null.
+    classes_initialized: HashSet<(usize, TypeIdx)>,
+    classes_initializing: HashSet<(usize, TypeIdx)>,
     /// The Activity being driven. It is its own ViewModelStoreOwner,
     /// LifecycleOwner, SavedStateRegistryOwner and Context, so the locals
     /// that name those things resolve to it.
@@ -343,6 +386,9 @@ pub struct Runtime {
     /// this, so it has to be one object: a fresh one per call never compares
     /// equal to itself and the value is never created.
     empty: u32,
+    /// Process-start timestamp. `uptimeMillis` is monotonic from here, so
+    /// time-based handlers observe real elapsed time instead of a constant.
+    start: std::time::Instant,
 }
 
 impl Runtime {
@@ -353,6 +399,8 @@ impl Runtime {
             cur: 0,
             heap: Vec::new(),
             statics: HashMap::new(),
+            classes_initialized: HashSet::new(),
+            classes_initializing: HashSet::new(),
             activity: 0,
             nodes: Vec::new(),
             node_stack: Vec::new(),
@@ -367,6 +415,7 @@ impl Runtime {
             system_out: 0,
             services: HashMap::new(),
             empty: 0,
+            start: std::time::Instant::now(),
         }
     }
 
@@ -396,17 +445,28 @@ impl Runtime {
     }
 
     /// Find a class by descriptor across every DEX file.
+    ///
+    /// A type can be *referenced* by a DEX that does not define it (`classes.dex`
+    /// mentions `DiscoverEntryKt`, `classes3.dex` defines it). Preferring the
+    /// first reference makes every cross-DEX static call look unresolvable, so
+    /// the DEX that actually defines the class wins; references are the fallback.
     fn resolve_class_any(&self, descriptor: &str) -> Option<(usize, TypeIdx)> {
+        let mut reference: Option<(usize, TypeIdx)> = None;
         for (i, dex) in self.dexes.iter().enumerate() {
             if let Some(pos) = dex
                 .types
                 .iter()
                 .position(|&s| dex.string(s) == descriptor)
             {
-                return Some((i, pos as TypeIdx));
+                if dex.class_def(pos as TypeIdx).is_some() {
+                    return Some((i, pos as TypeIdx));
+                }
+                if reference.is_none() {
+                    reference = Some((i, pos as TypeIdx));
+                }
             }
         }
-        None
+        reference
     }
 
     // ---- heap helpers ----------------------------------------------------
@@ -588,9 +648,8 @@ impl Runtime {
             kind: kind.to_string(),
             ..Default::default()
         });
-        match self.node_stack.last() {
-            Some(&parent) => self.nodes[parent].children.push(idx),
-            None => {}
+        if let Some(&parent) = self.node_stack.last() {
+            self.nodes[parent].children.push(idx);
         }
         self.node_stack.push(idx);
     }
@@ -605,16 +664,6 @@ impl Runtime {
         if let Some(&idx) = self.node_stack.last() {
             self.nodes[idx].props.push((name.to_string(), value.to_string()));
         }
-    }
-
-    /// Index of a field declared directly on a class, searched in one specific
-    /// DEX.
-    fn field_index_in(&self, dex_id: usize, class: TypeIdx, name: &str) -> Option<FieldIdx> {
-        let dex = self.dexes.get(dex_id)?;
-        dex.fields
-            .iter()
-            .position(|f| f.class as u32 == class && dex.string(f.name) == name)
-            .map(|i| i as FieldIdx)
     }
 
     /// Compose's slot table. A `remember` reads the current slot and writes
@@ -884,6 +933,38 @@ impl Runtime {
         }
     }
 
+    /// `NullSurrogateKt.NULL`, the Symbol a StateFlow parks in place of a real
+    /// null. Stable per process: it is compared by reference on every read.
+    fn stateflow_null(&mut self) -> u32 {
+        if let Some(&r) = self.services.get("__flow_null") {
+            return r;
+        }
+        let r = self.new_holder("Lkotlinx/coroutines/internal/Symbol;");
+        self.services.insert("__flow_null".into(), r);
+        r
+    }
+
+    /// A StateFlow holding `initial`.
+    fn state_flow(&mut self, initial: Value) -> u32 {
+        self.new_cell("Lkotlinx/coroutines/flow/StateFlowImpl;", initial)
+    }
+
+    /// Read the single-value slot of an object, tolerating one that never got
+    /// a payload attached.
+    fn cell_value(&self, r: u32) -> Value {
+        self.obj(r)
+            .and_then(|o| o.value.clone())
+            .unwrap_or(Value::Ref(0))
+    }
+
+    /// Write the single-value slot of an object, tolerating one that never got
+    /// a payload attached.
+    fn set_cell_value(&mut self, r: u32, v: Value) {
+        if self.obj(r).is_some() {
+            self.heap[r as usize].value = Some(v);
+        }
+    }
+
     /// Allocate a mutable single-value cell (boxed values, atomics).
     fn new_cell(&mut self, descriptor: &str, initial: Value) -> u32 {
         let t = self.type_index_for(descriptor);
@@ -932,6 +1013,52 @@ impl Runtime {
             .map(|i| i as FieldIdx)
     }
 
+    fn field_key(&self, fidx: FieldIdx) -> String {
+        let f = &self.d().fields[fidx as usize];
+        format!(
+            "{}:{}",
+            self.d().type_name(f.class as TypeIdx),
+            self.d().string(f.name)
+        )
+    }
+
+    /// Run a class's `<clinit>` the first time the class is touched, the way
+    /// ART does on first active use. A class currently initializing is not
+    /// re-entered: its own statics read as defaults until its `sput`s land.
+    fn ensure_clinit(&mut self, dex_id: usize, class_idx: TypeIdx, depth: usize) {
+        if class_idx == NO_INDEX || depth > MAX_DEPTH {
+            return;
+        }
+        // Fast path first: a class already touched in this DEX needs no scan.
+        let raw = (dex_id, class_idx);
+        if self.classes_initialized.contains(&raw) || self.classes_initializing.contains(&raw) {
+            return;
+        }
+        // Prefer the DEX that defines the class over one that merely names it.
+        let (dex_id, class_idx) = match self.resolve_class_any(
+            self.dexes[dex_id].type_name(class_idx),
+        ) {
+            Some(pair) => pair,
+            None => (dex_id, class_idx),
+        };
+        let key = (dex_id, class_idx);
+        if self.classes_initialized.contains(&key) || self.classes_initializing.contains(&key) {
+            self.classes_initialized.insert(raw);
+            return;
+        }
+        self.classes_initialized.insert(key);
+        self.classes_initialized.insert(raw);
+        let Some((d, enc, m)) = self.lookup(dex_id, class_idx, "<clinit>", None) else {
+            return;
+        };
+        if enc.code_off == 0 {
+            return;
+        }
+        self.classes_initializing.insert(key);
+        let _ = self.exec_resolved(d, enc, m, Vec::new(), depth + 1);
+        self.classes_initializing.remove(&key);
+    }
+
     /// Allocate the shimmed core objects and bind the static fields that point
     /// at them, so `getstatic System.out` resolves to a real object.
     fn boot(&mut self) {
@@ -943,10 +1070,12 @@ impl Runtime {
         self.system_out = self.alloc(self.type_index_for("Ljava/io/PrintStream;"));
         let out = Value::Ref(self.system_out);
         if let Some(f) = self.find_field("Ljava/lang/System;", "out") {
-            self.statics.insert(f, out.clone());
+            let k = self.field_key(f);
+            self.statics.insert(k, out.clone());
         }
         if let Some(f) = self.find_field("Ljava/lang/System;", "err") {
-            self.statics.insert(f, out);
+            let k = self.field_key(f);
+            self.statics.insert(k, out);
         }
     }
 
@@ -1110,7 +1239,18 @@ pub fn run_activity(&mut self, class_name: &str) -> Result<(), String> {
             let dex = &self.dexes[cur_dex];
             let cd = match dex.class_def(cur) {
                 Some(cd) => cd,
-                None => return fallback,
+                None => {
+                    // Referenced here, defined elsewhere: hop to the definition.
+                    let desc = dex.type_name(cur).to_string();
+                    match self.resolve_class_any(&desc) {
+                        Some((d2, t2)) if d2 != cur_dex || t2 != cur => {
+                            cur_dex = d2;
+                            cur = t2;
+                            continue;
+                        }
+                        _ => return fallback,
+                    }
+                }
             };
 
             if let Ok(data) = dex.class_data(cd.class_data_off) {
@@ -1121,7 +1261,7 @@ pub fn run_activity(&mut self, class_name: &str) -> Result<(), String> {
                     }
                     match sig {
                         Some(s) => {
-                            if self.sig_in(mid) == s {
+                            if self.sig_in_dex(cur_dex, mid) == s {
                                 return Some((cur_dex, em.clone(), em.method_idx));
                             }
                             if fallback.is_none() {
@@ -1154,9 +1294,16 @@ pub fn run_activity(&mut self, class_name: &str) -> Result<(), String> {
         fallback
     }
 
-    /// Render a method's signature using `dex_id` as the index space.
     fn sig_in(&self, mid: &MethodId) -> String {
-        let dex = &self.dexes[self.cur];
+        self.sig_in_dex(self.cur, mid)
+    }
+
+    /// Render a method's signature in one DEX's index space. Method/proto/type
+    /// indices are meaningless outside their own file, so reading a classes3
+    /// method through classes.dex's tables invents a signature that never
+    /// matches -- which is how every cross-DEX call fell through to a shim.
+    fn sig_in_dex(&self, dex_id: usize, mid: &MethodId) -> String {
+        let dex = &self.dexes[dex_id];
         let params: Vec<&str> = dex
             .proto(mid.proto)
             .map(|p| p.params.iter().map(|&t| dex.type_name(t)).collect())
@@ -1248,6 +1395,21 @@ pub fn has_class(&self, name: &str) -> bool {
         // here rather than through `exec`, so this is the only place that sees
         // all of them. The last body entered before the tree stops is where the
         // composition bailed.
+        let (own_class, own_name, own_params, own_static) = {
+            let m = &self.d().methods[method_idx as usize];
+            let params: Vec<String> = self
+                .d()
+                .proto(m.proto)
+                .map(|p| p.params.iter().map(|&t| self.d().type_name(t).to_string()).collect())
+                .unwrap_or_default();
+            (
+                m.class as TypeIdx,
+                self.d().string(m.name).to_string(),
+                params,
+                enc.access_flags & ACC_STATIC != 0,
+            )
+        };
+        let args = Self::normalize_wide_args(args, &own_params, !own_static);
         let mid = &self.d().methods[method_idx as usize];
         let is_composable = trace_composable()
             && self.d().string(mid.name) == "invoke"
@@ -1288,7 +1450,25 @@ pub fn has_class(&self, name: &str) -> bool {
             );
         }
 
-        let r = self.exec_body(enc, method_idx, args, depth);
+        if own_name != "<clinit>" {
+            self.ensure_clinit(dex_id, own_class, depth);
+            self.cur = dex_id;
+        }
+
+        let r = if let Some(re) = trace_method_match() {
+            let site = &self.d().methods[method_idx as usize];
+            let full = format!(
+                "{}.{}",
+                self.d().class_name(site.class as TypeIdx),
+                self.d().string(site.name)
+            );
+            if re.is_match(&full) {
+                eprintln!("apknative: {} @{}", full, depth);
+            }
+            self.exec_body(enc, method_idx, args, depth)
+        } else {
+            self.exec_body(enc, method_idx, args, depth)
+        };
         if is_composable {
             match &r {
                 Ok(_) => eprintln!("{}< ok", "  ".repeat(depth)),
@@ -1320,27 +1500,9 @@ pub fn has_class(&self, name: &str) -> bool {
         // Callee params live in the *last* `ins_size` registers.
         let want = code.ins_size as usize;
         let base = code.registers_size as usize - want;
-        let supplied = want;
-        if args.len() < supplied {
-            let mid = &self.d().methods[enc.method_idx as usize];
-            let params: Vec<&str> = self
-                .d()
-                .proto(mid.proto)
-                .map(|p| p.params.iter().map(|&t| self.d().type_name(t)).collect())
-                .unwrap_or_default();
-            return Err(format!(
-                "{}: resolved to {}.{}({}) needing {} args, call supplied {}",
-                mname,
-                self.d().class_name(mid.class as TypeIdx),
-                mname,
-                params.join(", "),
-                supplied,
-                args.len()
-            ));
-        }
         // Lay arguments out in the frame. `ins_size` counts 32-bit words, so a
         // long or double parameter occupies two consecutive registers while the
-        // caller passes it as a single value.
+        // caller passes it as a single value (normalized in dispatch).
         let param_types: Vec<String> = self
             .d()
             .proto(self.d().methods[enc.method_idx as usize].proto)
@@ -1351,6 +1513,18 @@ pub fn has_class(&self, name: &str) -> bool {
                     .collect()
             })
             .unwrap_or_default();
+        let supplied = param_types.len() + usize::from(!is_static);
+        if args.len() < supplied {
+            return Err(format!(
+                "{}: resolved to {}.{}({}) needing {} args, call supplied {}",
+                mname,
+                self.d().class_name(class_idx),
+                mname,
+                param_types.join(", "),
+                supplied,
+                args.len()
+            ));
+        }
 
         let mut arg_i = 0usize;
         let mut slot = 0usize;
@@ -1535,6 +1709,7 @@ pub fn has_class(&self, name: &str) -> bool {
                 }
                 0x22 => {
                     let t = insns[pc + 1] as TypeIdx;
+                    self.ensure_clinit(self.cur, t, depth);
                     let r = self.alloc(t);
                     setreg!(aa, Value::Ref(r));
                 }
@@ -1639,9 +1814,10 @@ pub fn has_class(&self, name: &str) -> bool {
                     let b = ((unit >> 12) & 0x0f) as usize;
                     let fidx = insns[pc + 1] as FieldIdx;
                     let obj = reg!(b).as_ref();
+                    let key = self.field_key(fidx);
                     let v = self
                         .obj(obj)
-                        .and_then(|o| o.fields.get(&fidx).cloned())
+                        .and_then(|o| o.fields.get(&key).cloned())
                         .unwrap_or(Value::Int(0));
                     setreg!(a, v);
                 }
@@ -1652,20 +1828,25 @@ pub fn has_class(&self, name: &str) -> bool {
                     let obj = reg!(b).as_ref();
                     let v = reg!(a);
                     if obj != 0 {
-                        self.heap[obj as usize].fields.insert(fidx, v);
+                        let key = self.field_key(fidx);
+                        self.heap[obj as usize].fields.insert(key, v);
                     }
                 }
 
                 // ---- static fields ----
                 0x60..=0x66 => {
                     let fidx = insns[pc + 1] as FieldIdx;
-                    let v = self.statics.get(&fidx).cloned().unwrap_or(Value::Int(0));
+                    let fclass = self.d().fields[fidx as usize].class as TypeIdx;
+                    self.ensure_clinit(self.cur, fclass, depth);
+                    let key = self.field_key(fidx);
+                    let v = self.statics.get(&key).cloned().unwrap_or(Value::Int(0));
                     setreg!(aa, v);
                 }
                 0x67..=0x6d => {
                     let fidx = insns[pc + 1] as FieldIdx;
                     let v = reg!(aa);
-                    self.statics.insert(fidx, v);
+                    let key = self.field_key(fidx);
+                    self.statics.insert(key, v);
                 }
 
                 // ---- invokes ----
@@ -1703,15 +1884,17 @@ pub fn has_class(&self, name: &str) -> bool {
                     // packed-switch: keys are a dense run, so find the slot.
                     let q = Self::switch_payload(insns, pc)
                         .ok_or("packed-switch payload not found")?;
-                    let size = insns[q + 1] as usize;
+                    let size = insns.get(q + 1).copied().unwrap_or(0) as usize;
                     let keys = q + 2;
                     let val = reg!(aa).as_int() as u32;
                     for i in 0..size {
-                        let k = insns[keys + i * 2] as u32 | ((insns[keys + i * 2 + 1] as u32) << 16);
+                        let Some(lo) = insns.get(keys + i * 2) else { break };
+                        let hi = insns.get(keys + i * 2 + 1).copied().unwrap_or(0);
+                        let k = *lo as u32 | ((hi as u32) << 16);
                         if k == val {
                             let t = keys + size * 2 + i * 2;
-                            let off = insns[t] as i16 as i32;
-                            next = (pc as i32 + off) as usize;
+                            let Some(off) = insns.get(t) else { break };
+                            next = (pc as i32 + *off as i16 as i32) as usize;
                             break;
                         }
                     }
@@ -1720,15 +1903,17 @@ pub fn has_class(&self, name: &str) -> bool {
                     // sparse-switch: parallel key and target tables.
                     let q = Self::switch_payload(insns, pc)
                         .ok_or("sparse-switch payload not found")?;
-                    let size = insns[q + 1] as usize;
+                    let size = insns.get(q + 1).copied().unwrap_or(0) as usize;
                     let keys = q + 2;
                     let targets = keys + size * 2;
                     let val = reg!(aa).as_int() as u32;
                     for i in 0..size {
-                        let k = insns[keys + i * 2] as u32 | ((insns[keys + i * 2 + 1] as u32) << 16);
+                        let Some(lo) = insns.get(keys + i * 2) else { break };
+                        let hi = insns.get(keys + i * 2 + 1).copied().unwrap_or(0);
+                        let k = *lo as u32 | ((hi as u32) << 16);
                         if k == val {
-                            let off = insns[targets + i * 2] as i16 as i32;
-                            next = (pc as i32 + off) as usize;
+                            let Some(off) = insns.get(targets + i * 2) else { break };
+                            next = (pc as i32 + *off as i16 as i32) as usize;
                             break;
                         }
                     }
@@ -1925,14 +2110,21 @@ pub fn has_class(&self, name: &str) -> bool {
 /// immediately before it, optionally separated by nop padding, so walk back
 /// over zero words.
 fn switch_payload(insns: &[u16], pc: usize) -> Option<usize> {
-    let mut q = pc;
-    while q > 0 {
-        q -= 1;
-        if insns[q] != 0x0000 {
-            return Some(q);
-        }
+    // 31t format: the payload offset is the signed unit after the opcode,
+    // relative to this instruction. Payloads carry ident 0x0100 (packed) or
+    // 0x0200 (sparse). Walking backwards for a non-zero word lands on an
+    // unrelated instruction whenever sizes run past the code end.
+    let off = *insns.get(pc + 1)? as i16 as i32;
+    let q = pc as i32 + off;
+    if q < 0 || q as usize >= insns.len() {
+        return None;
     }
-    None
+    let ident = insns[q as usize];
+    if ident == 0x0100 || ident == 0x0200 {
+        Some(q as usize)
+    } else {
+        None
+    }
 }
 
 /// Float and double arithmetic. The 23x forms are 0xa6-0xaf and the 2addr
@@ -2201,6 +2393,14 @@ fn arith(&self, op: u8, x: Value, y: Value, is_long: bool) -> Value {
             // arity is the second argument because this one is static, so the
             // object is first -- reading args[1] returns the arity and the
             // composable body never gets invoked.
+            // Real checkRadix throws on a radix outside 2..=36. The radix it
+            // receives here can be a modelled zero (a density/property shim
+            // upstream), never a real app bug, so clamp instead of letting
+            // the composition die on an exception Android would not throw.
+            ("kotlin/text/CharsKt__CharJVMKt", "checkRadix") => {
+                let r = args.first().map(|v| v.as_int()).unwrap_or(10);
+                Value::Int(if (2..=36).contains(&r) { r } else { 10 })
+            }
             ("kotlin/jvm/internal/TypeIntrinsics", "beforeCheckcastToFunctionOfArity") => {
                 args.first().cloned().unwrap_or(Value::Ref(0))
             }
@@ -2224,11 +2424,12 @@ fn arith(&self, op: u8, x: Value, y: Value, is_long: bool) -> Value {
                 // argument. Without one stored the generated invoke() calls
                 // null and the composable body never runs.
                 let block = args.get(2).cloned().or_else(|| args.get(1).cloned());
-                if let (Some(block), Some(fi)) = (
-                    block.clone(),
-                    self.field_index_in(owner, ci, "_block"),
-                ) {
-                    self.heap[l as usize].fields.insert(fi, block);
+                if let Some(block) = block.clone() {
+                    let key = format!(
+                        "{}:_block",
+                        self.dexes[owner].type_name(ci)
+                    );
+                    self.heap[l as usize].fields.insert(key, block);
                 }
                 // The object is typed as the interface, so its class name says
                 // nothing. The `_block` it holds names the composable.
@@ -2341,6 +2542,59 @@ fn arith(&self, op: u8, x: Value, y: Value, is_long: bool) -> Value {
                 "kotlin/coroutines/JobKt",
                 "CompletableJob" | "CompletableJob$default",
             ) => Value::Ref(self.new_holder("Lkotlinx/coroutines/Job;")),
+            // ---- state flows -------------------------------------------------------
+            //
+            // `StateFlowKt.MutableStateFlow(value)`, read off
+            // StateFlowKt.MutableStateFlow at 0x35a734: a null argument becomes
+            // `NullSurrogateKt.NULL`, a Symbol, because a StateFlow must never
+            // hold null -- in a StateFlow "null" and "no value yet" are the
+            // same thing, and it has to tell them apart. So the sentinel is
+            // stored and unwrapped again on read.
+            //
+            // The value lives in the object's single-value slot. Reads and
+            // writes go through it, so the same flow read twice in a row gives
+            // the same answer, which is the entire contract.
+            (
+                "kotlinx/coroutines/flow/StateFlowKt",
+                "MutableStateFlow" | "MutableStateFlow$default",
+            ) => {
+                let initial = args.first().cloned().unwrap_or(Value::Ref(0));
+                let v = if initial.as_ref() == 0 {
+                    Value::Ref(self.stateflow_null())
+                } else {
+                    initial
+                };
+                Value::Ref(self.state_flow(v))
+            }
+            // `getValue()` unwraps the null sentinel on the way out.
+            (
+                "kotlinx/coroutines/flow/StateFlowImpl"
+                | "kotlinx/coroutines/flow/StateFlow"
+                | "kotlinx/coroutines/flow/MutableStateFlow",
+                "getValue",
+            ) => {
+                let v = args.first().map(|v| v.as_ref()).unwrap_or(0);
+                let stored = self.cell_value(v);
+                if stored.as_ref() == self.stateflow_null() {
+                    Value::Ref(0)
+                } else {
+                    stored
+                }
+            }
+            // Writing the value. Nothing is listening for it -- recomposition
+            // does not exist yet -- so this only has to leave the object
+            // holding the new value.
+            (
+                "kotlinx/coroutines/flow/StateFlowImpl"
+                | "kotlinx/coroutines/flow/MutableStateFlow",
+                "setValue",
+            ) => {
+                let v = args.first().map(|v| v.as_ref()).unwrap_or(0);
+                if let Some(new) = args.get(1) {
+                    self.set_cell_value(v, new.clone());
+                }
+                Value::Void
+            }
             // ---- coroutines -------------------------------------------------
             //
             // Kotlin compiles a suspend function into a state machine: a class
@@ -2644,6 +2898,38 @@ fn arith(&self, op: u8, x: Value, y: Value, is_long: bool) -> Value {
         Some(r)
     }
 
+    /// Caller-collected invoke arguments are in *register words*: a long or
+    /// double occupies two slots (value + padding). Internal callers pass
+    /// one Value per parameter. Strip the padding slots when the argument
+    /// count matches the word count, so `fill$default([J,J,I,I,I,Object)`
+    /// does not feed its from/to/mask slots from the long's padding register.
+    fn normalize_wide_args(args: Vec<Value>, params: &[String], has_receiver: bool) -> Vec<Value> {
+        let logical = params.len() + has_receiver as usize;
+        let words: usize =
+            params.iter().map(|p| if p == "J" || p == "D" { 2 } else { 1 }).sum::<usize>()
+                + has_receiver as usize;
+        if args.len() != words || words == logical {
+            return args;
+        }
+        let mut out: Vec<Value> = Vec::with_capacity(logical);
+        let mut it = args.into_iter();
+        if has_receiver {
+            if let Some(r) = it.next() {
+                out.push(r);
+            }
+        }
+        for p in params {
+            match it.next() {
+                Some(v) => out.push(v),
+                None => break,
+            }
+            if p == "J" || p == "D" {
+                it.next();
+            }
+        }
+        out
+    }
+
     /// Resolve a call site and invoke it.
     ///
     /// Non-virtual forms already name the exact method in their method_id, so
@@ -2661,15 +2947,23 @@ fn arith(&self, op: u8, x: Value, y: Value, is_long: bool) -> Value {
         self.cur = dex_id;
 
         // Intercept framework methods whose real bytecode we can't satisfy.
-        {
+        let args = {
             let site = &self.d().methods[mid as usize];
             let cls = self.d().class_name(site.class as TypeIdx);
             let mname = self.d().string(site.name).to_string();
+            let params: Vec<String> = self
+                .d()
+                .proto(site.proto)
+                .map(|p| p.params.iter().map(|&t| self.d().type_name(t).to_string()).collect())
+                .unwrap_or_default();
+            let is_static = matches!(op, 0x71 | 0x75);
+            let args = Self::normalize_wide_args(args, &params, !is_static);
             if let Some(v) = self.framework_override(&cls, &mname, &args) {
                 self.cur = saved;
                 return Ok(v);
             }
-        }
+            args
+        };
 
         // invoke-interface resolves on the receiver's runtime class, exactly
         // like invoke-virtual -- the method_id names an abstract interface
@@ -2709,6 +3003,22 @@ fn arith(&self, op: u8, x: Value, y: Value, is_long: bool) -> Value {
         let idx = self.alloc(t);
         self.heap[idx as usize].elems = Some(Vec::new());
         idx
+    }
+
+    /// Invoke a `Function0`'s own `invoke()`. The lambda body is real app
+    /// bytecode; resolving on the object's runtime class -- which may live in
+    /// a different DEX than the caller -- is the whole trick.
+    fn call_function0(&mut self, r: u32) -> Value {
+        let Some(o) = self.obj(r).map(|o| (o.dex, o.class_idx)) else {
+            return Value::Ref(0);
+        };
+        match self.lookup(o.0, o.1, "invoke", Some("()Ljava/lang/Object;")) {
+            Some((d, enc, m)) => {
+                self.exec_resolved(d, enc, m, vec![Value::Ref(r)], 1)
+                    .unwrap_or(Value::Ref(0))
+            }
+            None => Value::Ref(0),
+        }
     }
 
     fn ensure_cell(&mut self, r: u32, class: &str) -> u32 {
@@ -2798,6 +3108,10 @@ fn obj(&self, r: u32) -> Option<&Object> {
         // directly, so the only place the boolean-ness survives is here -- a
         // Value::Int(1) is otherwise indistinguishable from the integer 1.
         let sig = self.sig_in(m);
+
+        // Several branches below compare dotted names; older ones expect the
+        // DEX's slashed form. Carry both: `class` raw, `cdot` dotted.
+        let cdot = class.replace('/', ".");
 
         if name == "<init>" || name == "<clinit>" {
             return Ok(Value::Void);
@@ -2983,7 +3297,7 @@ fn obj(&self, r: u32) -> Option<&Object> {
         // Intrinsics.areEqual is Kotlin's null-safe == and the most-called
         // thing in the missing list. Identity for references, bitwise
         // otherwise, so 0 == 0.0 stays false.
-        if class.ends_with("kotlin.jvm.internal.Intrinsics") && name == "areEqual" {
+        if cdot.ends_with("kotlin.jvm.internal.Intrinsics") && name == "areEqual" {
             let a = args.first().cloned().unwrap_or(Value::Ref(0));
             let b = args.get(1).cloned().unwrap_or(Value::Ref(0));
             let eq = match (&a, &b) {
@@ -2996,10 +3310,10 @@ fn obj(&self, r: u32) -> Option<&Object> {
 
         // One thread, always the same one. Compose keys snapshots and slot
         // tables off it, and a stable identity is all they need.
-        if class == "java.lang.Thread" && name == "currentThread" {
+        if cdot == "java.lang.Thread" && name == "currentThread" {
             return Ok(Value::Ref(self.thread));
         }
-        if class == "java.lang.Thread" && (name == "getId" || name == "hashCode") {
+        if cdot == "java.lang.Thread" && (name == "getId" || name == "hashCode") {
             return Ok(if name == "getId" {
                 Value::Long(1)
             } else {
@@ -3008,13 +3322,18 @@ fn obj(&self, r: u32) -> Option<&Object> {
         }
 
         // Unboxing: a boxed number read back out is the number.
-        if matches!(class.as_str(), "java.lang.Integer" | "java.lang.Long" | "java.lang.Float"
+        if matches!(cdot.as_str(), "java.lang.Integer" | "java.lang.Long" | "java.lang.Float"
                 | "java.lang.Double" | "java.lang.Number" | "java.lang.Byte"
                 | "java.lang.Short" | "java.lang.Character")
             && matches!(name.as_str(),
                 "intValue" | "longValue" | "floatValue" | "doubleValue")
         {
-            let v = args.first().cloned().unwrap_or(Value::Int(0));
+            let raw = args.first().cloned().unwrap_or(Value::Int(0));
+            let v = if raw.as_ref() != 0 {
+                self.cell_value(raw.as_ref())
+            } else {
+                raw
+            };
             return Ok(match name.as_str() {
                 "longValue" => Value::Long(v.as_long()),
                 "floatValue" => Value::Float(v.as_f32()),
@@ -3022,27 +3341,48 @@ fn obj(&self, r: u32) -> Option<&Object> {
                 _ => Value::Int(v.as_int()),
             });
         }
-        if class == "java.lang.Float" && name == "floatToRawIntBits" {
+        if cdot == "java.lang.Float" && name == "valueOf" {
+            let f = args.first().map(|v| v.as_f32()).unwrap_or(0.0);
+            return Ok(Value::Ref(self.new_cell("Ljava/lang/Float;", Value::Float(f))));
+        }
+        if cdot == "java.lang.Float" && (name == "hashCode" || name == "isNaN") {
+            let f = if sig.contains("(F)") {
+                args.first().map(|v| v.as_f32()).unwrap_or(0.0)
+            } else {
+                let recv = args.first().map(|v| v.as_ref()).unwrap_or(0);
+                self.cell_value(recv).as_f32()
+            };
+            return Ok(if name == "hashCode" {
+                Value::Int(f.to_bits() as i32)
+            } else {
+                Value::Int(i32::from(f.is_nan()))
+            });
+        }
+        if cdot == "java.lang.Double" && name == "valueOf" {
+            let d = args.first().map(|v| v.as_f64()).unwrap_or(0.0);
+            return Ok(Value::Ref(self.new_cell("Ljava/lang/Double;", Value::Double(d))));
+        }
+        if cdot == "java.lang.Float" && name == "floatToRawIntBits" {
             return Ok(Value::Int(
                 args.first().map(|v| v.as_f32()).unwrap_or(0.0).to_bits() as i32,
             ));
         }
-        if class == "java.lang.Float" && name == "compare" {
+        if cdot == "java.lang.Float" && name == "compare" {
             let a = args.first().map(|v| v.as_f32()).unwrap_or(0.0);
             let b = args.get(1).map(|v| v.as_f32()).unwrap_or(0.0);
             return Ok(Value::Int(if a < b { -1 } else if a > b { 1 } else { 0 }));
         }
         // A context plus another context is a context, and nothing here
         // schedules anything, so the left-hand one is the whole answer.
-        if class.ends_with("kotlin.coroutines.CoroutineContext") && name == "plus" {
+        if cdot.ends_with("kotlin.coroutines.CoroutineContext") && name == "plus" {
             return Ok(args.first().cloned().unwrap_or(Value::Ref(0)));
         }
         // Wrapping a map changes nothing: there is one thread to be safe from.
-        if class == "java.util.Collections" && name == "synchronizedMap" {
+        if cdot == "java.util.Collections" && name == "synchronizedMap" {
             return Ok(args.first().cloned().unwrap_or(Value::Ref(0)));
         }
         // Folding a modifier chain with no operation leaves it as it was.
-        if class == "androidx.compose.ui.Modifier" && name == "foldIn" {
+        if cdot == "androidx.compose.ui.Modifier" && name == "foldIn" {
             return Ok(args.get(1).cloned().unwrap_or(Value::Ref(0)));
         }
 
@@ -3471,13 +3811,14 @@ fn obj(&self, r: u32) -> Option<&Object> {
         if class.ends_with("State") && name == "getValue" {
             let recv = args.first().map(|v| v.as_ref()).unwrap_or(0);
             if let Some(o) = self.heap.get(recv as usize) {
-                let (od, ci) = (o.dex, o.class_idx);
-                if let Some(fi) = self.field_index_in(od, ci, "value") {
-                    return Ok(self.heap[recv as usize]
-                        .fields
-                        .get(&fi)
-                        .cloned()
-                        .unwrap_or(Value::Ref(0)));
+                if o.dex < self.dexes.len() {
+                    let key = format!(
+                        "{}:value",
+                        self.dexes[o.dex].type_name(o.class_idx)
+                    );
+                    if let Some(v) = self.heap[recv as usize].fields.get(&key).cloned() {
+                        return Ok(v);
+                    }
                 }
             }
             return Ok(args.first().map(|v| v.as_ref()).map(Value::Ref).unwrap_or(Value::Ref(0)));
@@ -3721,6 +4062,879 @@ fn obj(&self, r: u32) -> Option<&Object> {
             }
             let r = self.new_string(&out);
             return Ok(Value::Ref(r));
+        }
+
+        // ---- shims answered from the missing-shim frontier -----------------
+        //
+        // Each branch carries a missing-shim signature that reached here in a
+        // real run; the answer mirrors what ART would have done for the
+        // program state we actually model, not an arbitrary default.
+
+        // java.lang.Math — only the comparison overloads appear.
+        if class == "java/lang/Math" && (name == "max" || name == "min") {
+            let a = args.first().cloned().unwrap_or(Value::Int(0));
+            let b = args.get(1).cloned().unwrap_or(Value::Int(0));
+            let max = name == "max";
+            return Ok(match &a {
+                Value::Long(_) => Value::Long(if max { a.as_long().max(b.as_long()) } else { a.as_long().min(b.as_long()) }),
+                Value::Float(_) => Value::Float(if max { a.as_f32().max(b.as_f32()) } else { a.as_f32().min(b.as_f32()) }),
+                Value::Double(_) => Value::Double(if max { a.as_f64().max(b.as_f64()) } else { a.as_f64().min(b.as_f64()) }),
+                _ => Value::Int(if max { a.as_int().max(b.as_int()) } else { a.as_int().min(b.as_int()) }),
+            });
+        }
+
+        // Monotonic uptime. A real system clock keeps android.os.Handler
+        // postDelayed fences working; zero as a constant would make every
+        // pending fence "due now" and reorder real work.
+        if class == "android/os/SystemClock" && name == "uptimeMillis" {
+            let ups = self.start.elapsed().as_millis().min(i64::MAX as u128) as i64;
+            return Ok(Value::Long(ups));
+        }
+
+        // TextUtils.isEmpty(Int, String) — the truth of the emptiness.
+        if class == "android/text/TextUtils" && name == "isEmpty" {
+            let s = self
+                .string_text(args.get(1).unwrap_or(&Value::Void))
+                .map(|s| s.is_empty())
+                .unwrap_or(true);
+            return Ok(Value::Int(i32::from(s)));
+        }
+
+        if class == "android/app/NotificationManager" && (name == "cancel" || name == "notify") {
+            return Ok(Value::Void);
+        }
+
+        if class == "android/app/UiModeManager" && name == "getNightMode" {
+            return Ok(Value::Int(0));
+        }
+
+        if class == "android/os/LocaleList" && name == "toLanguageTags" {
+            let r = self.new_string("en-US");
+            return Ok(Value::Ref(r));
+        }
+
+        if class == "android/content/res/Configuration" && name == "getLocales" {
+            return Ok(self.service("Landroid/os/LocaleList;"));
+        }
+
+        if class == "java/util/concurrent/locks/Lock"
+            && (name == "lock" || name == "lockInterruptibly" || name == "unlock")
+        {
+            return Ok(Value::Void);
+        }
+
+        // kotlinx.coroutines: a dispatcher's .immediate is the same object.
+        if class.ends_with("CoroutineDispatcher") && name == "getImmediate" {
+            return Ok(args.first().cloned().unwrap_or(Value::Ref(0)));
+        }
+
+        // kotlinx.serialization descriptors. Nothing here serialises real
+        // values, so a descriptor is a named opaque object and `kind` is
+        // CLASS, which is what every `SerialDescriptor` factory yields.
+        if cdot.ends_with("serialization.KSerializer") && name == "getDescriptor" {
+            return Ok(self.service("Lkotlinx/serialization/descriptors/SerialDescriptor;"));
+        }
+        if cdot.ends_with("serialization.descriptors.SerialDescriptor") && name == "getKind" {
+            return Ok(self.service("Lkotlinx/serialization/descriptors/SerialKind;"));
+        }
+        if cdot.ends_with("serialization.descriptors.SerialDescriptorsKt")
+            && (name == "SerialDescriptor" || name == "buildClassSerialDescriptor")
+        {
+            return Ok(Value::Ref(self.new_holder(
+                "Lkotlinx/serialization/descriptors/SerialDescriptor;",
+            )));
+        }
+
+        // androidx.window: foldable support never runs without a real display
+        // service, so the extension provider is inert and its API level 1.
+        if cdot.ends_with("sidecar.SidecarProvider") && name == "getApiVersion" {
+            let r = self.new_string("1.0");
+            return Ok(Value::Ref(r));
+        }
+        if cdot.ends_with("WindowExtensionsProvider") && name == "getWindowExtensions" {
+            return Ok(self.service("Landroidx/window/extensions/WindowExtensions;"));
+        }
+        if cdot.ends_with("WindowExtensions") && name == "getVendorApiLevel" {
+            return Ok(Value::Int(1));
+        }
+        if cdot.ends_with("Decorator") && name == "decorate" {
+            return Ok(args.get(1).cloned().unwrap_or(Value::Ref(0)));
+        }
+        if cdot.ends_with("WindowInfoTracker") && name == "windowLayoutInfo" {
+            return Ok(Value::Ref(self.new_holder("Lkotlinx/coroutines/flow/Flow;")));
+        }
+
+        // Compose runtime bookkeeping. Defaults/providers contribute nothing
+        // on a single-composition run, but they must *run*, else the slot
+        // table and every following read fall behind the app's expectations.
+        if cdot.ends_with("runtime.Composer") && name == "getCurrentCompositionLocalMap" {
+            return Ok(self.service("Landroidx/compose/runtime/CompositionLocalMap;"));
+        }
+
+        // Serialised Kotlin objects need a kind; CLASS is what every
+        // descriptor factory installs here.
+        if cdot.ends_with("serialization.descriptors.SerialDescriptor") && name == "elements" {
+            return Ok(Value::Ref(self.new_holder("Ljava/lang/Object;")));
+        }
+
+        // Compose's bookkeeping around defaults and providers is pure slot
+        // discipline: it opens a scope the matching `end*` closes. Skipping
+        // the open would leave the following `end*` unmatched and the slot
+        // table out of step with the app, so these run as true no-ops —
+        // they open and close nothing we track, but their * ,-matched
+        // paired call sites stay synchronised.
+        if cdot.ends_with("runtime.Composer")
+            && matches!(
+                name.as_str(),
+                "startDefaults" | "endDefaults"
+                    | "startProviders" | "endProviders"
+                    | "startProvider" | "endProvider"
+                    | "startProcedure" | "endProcedure"
+            )
+        {
+            return Ok(Value::Void);
+        }
+        if cdot.ends_with("runtime.snapshots.Snapshot") && name == "recordModified$runtime" {
+            return Ok(Value::Void);
+        }
+        // A provided value is a wrapper; the only thing a default provider
+        // needs back is *something* stable per call.
+        if cdot.ends_with("runtime.ProvidableCompositionLocal")
+            && name.starts_with("defaultProvidedValue")
+        {
+            return Ok(Value::Ref(
+                self.new_holder("Landroidx/compose/runtime/ProvidedValue;"),
+            ));
+        }
+
+        // Snapshots: a global snapshot is read-only and has no write observer
+        // registered, which the caller null-checks -- null is the real answer.
+        if cdot.ends_with("runtime.snapshots.Snapshot") && name == "getReadOnly" {
+            return Ok(Value::Int(1));
+        }
+        if cdot.ends_with("runtime.snapshots.Snapshot") && name == "getWriteObserver$runtime" {
+            return Ok(Value::Ref(0));
+        }
+
+        // PersistentList.addAll must NOT return the receiver: the whole point
+        // of the persistent type is that the old list keeps its contents.
+        if cdot.ends_with("external.kotlinx.collections.immutable.PersistentList")
+            && name == "addAll"
+        {
+            let src = args.first().map(|v| v.as_ref()).unwrap_or(0);
+            let other = args.get(1).map(|v| v.as_ref()).unwrap_or(0);
+            let mut items = self.obj(src).and_then(|o| o.elems.clone()).unwrap_or_default();
+            items.extend(self.obj(other).and_then(|o| o.elems.clone()).unwrap_or_default());
+            let idx = self.new_holder(
+                "Landroidx/compose/runtime/external/kotlinx/collections/immutable/PersistentList;",
+            );
+            self.heap[idx as usize].elems = Some(items);
+            return Ok(Value::Ref(idx));
+        }
+
+        // kotlin.Lazy: evaluate Function0 exactly once and remember it.
+        if cdot.ends_with("kotlin.LazyKt__LazyJVMKt")
+            && (name == "lazy" || name == "lazy$default")
+        {
+            let f = args.get(1).cloned().unwrap_or(Value::Ref(0));
+            let idx = self.new_holder("Lkotlin/Lazy;");
+            self.heap[idx as usize].elems = Some(vec![f, Value::Ref(0), Value::Int(0)]);
+            return Ok(Value::Ref(idx));
+        }
+        if cdot.ends_with("kotlin.Lazy") && name == "getValue" {
+            let recv = args.first().map(|v| v.as_ref()).unwrap_or(0);
+            if let Some(o) = self.obj(recv) {
+                let done = matches!(o.elems.as_ref().and_then(|e| e.get(2)), Some(Value::Int(1)));
+                if !done {
+                    let f = self
+                        .heap
+                        .get(recv as usize)
+                        .and_then(|o| o.elems.as_ref().and_then(|e| e.first()).cloned())
+                        .unwrap_or(Value::Ref(0));
+                    let v = self.call_function0(f.as_ref());
+                    if let Some(e) = self.heap.get_mut(recv as usize) {
+                        if let Some(e) = e.elems.as_mut() {
+                            e[1] = v;
+                            if e.len() > 2 {
+                                e[2] = Value::Int(1);
+                            }
+                        }
+                    }
+                }
+                return Ok(self
+                    .heap
+                    .get(recv as usize)
+                    .and_then(|o| o.elems.as_ref().and_then(|e| e.get(1)).cloned())
+                    .unwrap_or(Value::Ref(0)));
+            }
+        }
+
+        // kotlin.sequences: generateSequence(f) produces whatever `f` stops
+        // returning null for. The iterator caches one peeked-ahead item.
+        if cdot.ends_with("kotlin.sequences.SequencesKt__SequencesKt")
+            && name.starts_with("generateSequence")
+        {
+            let f = args.first().cloned().unwrap_or(Value::Ref(0));
+            let idx = self.new_holder("Lkotlin/sequences/Sequence;");
+            self.heap[idx as usize].elems = Some(vec![f]);
+            return Ok(Value::Ref(idx));
+        }
+        if class.ends_with("kotlin/sequences/Sequence") && name == "iterator" {
+            let f = self.obj(args.first().map(|v| v.as_ref()).unwrap_or(0))
+                .and_then(|o| o.elems.as_ref().and_then(|e| e.first()).cloned())
+                .unwrap_or(Value::Ref(0));
+            let it = self.new_cell("Ljava/util/Sequence$Itr;", Value::Int(0));
+            self.heap[it as usize].elems = Some(vec![f, Value::Ref(0), Value::Int(0)]);
+            return Ok(Value::Ref(it));
+        }
+        if class.contains("Sequence$Itr") {
+            // Layout: e[0]=the Function0, e[1]=peeked value (Ref(0)=none),
+            // e[2]=done flag as Int(0)/Int(1).
+            let recv = args.first().map(|v| v.as_ref()).unwrap_or(0);
+            let o = self.obj(recv).cloned();
+            if let Some(o) = o {
+                let done = matches!(o.elems.as_ref().and_then(|e| e.get(2)), Some(Value::Int(1)));
+                if name == "hasNext" {
+                    if done {
+                        return Ok(Value::Int(0));
+                    }
+                    let peeked = !o
+                        .elems
+                        .as_ref()
+                        .and_then(|e| e.get(1))
+                        .map(|v| matches!(v, Value::Ref(0)))
+                        .unwrap_or(true);
+                    if peeked {
+                        return Ok(Value::Int(1));
+                    }
+                    // Nothing peeked ahead: ask the producer itself.
+                    let f = o
+                        .elems
+                        .as_ref()
+                        .and_then(|e| e.first())
+                        .cloned()
+                        .unwrap_or(Value::Ref(0));
+                    let v = self.call_function0(f.as_ref());
+                    if let Some(e) = self.heap.get_mut(recv as usize).and_then(|h| h.elems.as_mut()) {
+                        if matches!(v, Value::Ref(0)) {
+                            e[2] = Value::Int(1);
+                            return Ok(Value::Int(0));
+                        }
+                        e[1] = v;
+                    }
+                    return Ok(Value::Int(1));
+                }
+                if name == "next" {
+                    let cached = o.elems.as_ref().and_then(|e| e.get(1)).cloned();
+                    if let Some(e) = self.heap.get_mut(recv as usize).and_then(|h| h.elems.as_mut()) {
+                        e[1] = Value::Ref(0);
+                    }
+                    return Ok(cached.unwrap_or(Value::Ref(0)));
+                }
+            }
+        }
+
+        // java.util.Arrays on Object[] holders.
+        if cdot == "java.util.Arrays" && name == "copyOf" {
+            let src = args.first().map(|v| v.as_ref()).unwrap_or(0);
+            let n = args.get(1).map(|v| v.as_int()).unwrap_or(0).max(0) as usize;
+            let mut items = self.obj(src).and_then(|o| o.elems.clone()).unwrap_or_default();
+            items.extend(
+                std::iter::repeat_n(Value::Ref(0), n.saturating_sub(items.len()).min(1024)),
+            );
+            items.truncate(n);
+            // Keep the source array's own type so aget on the copy behaves
+            // exactly like aget on the original.
+            let (dex_id, t) = self
+                .obj(src)
+                .map(|o| {
+                    let (dex, ci) = (o.dex, o.class_idx);
+                    if dex < self.dexes.len() && ci != NO_INDEX {
+                        (dex, ci)
+                    } else {
+                        (self.cur, self.type_index_for("Ljava/lang/Object;"))
+                    }
+                })
+                .unwrap_or((self.cur, self.type_index_for("Ljava/lang/Object;")));
+            let saved = self.cur;
+            self.cur = dex_id;
+            let idx = self.alloc(t);
+            self.cur = saved;
+            self.heap[idx as usize].elems = Some(items);
+            return Ok(Value::Ref(idx));
+        }
+        if cdot == "java.util.Arrays" && name == "equals" {
+            let a = args.first().map(|v| v.as_ref()).unwrap_or(0);
+            let b = args.get(1).map(|v| v.as_ref()).unwrap_or(0);
+            let same = match (self.obj(a), self.obj(b)) {
+                (Some(x), Some(y)) => {
+                    let x = x.elems.clone().unwrap_or_default();
+                    let y = y.elems.clone().unwrap_or_default();
+                    x.len() == y.len() && x.iter().zip(&y).all(|(p, q)| p == q)
+                }
+                (None, None) => args.first() == args.get(1),
+                _ => false,
+            };
+            return Ok(Value::Int(i32::from(same)));
+        }
+
+        // An ArrayDeque-style iterator works on any holder; java/util/* above
+        // already answers collection instances, so reaching here means the
+        // receiver was Iterable-typed on a stub object.
+        if cdot == "java.lang.Iterable" && name == "iterator" {
+            let items: Vec<Value> = self
+                .obj(args.first().map(|v| v.as_ref()).unwrap_or(0))
+                .and_then(|o| o.elems.clone())
+                .unwrap_or_default();
+            let it = self.new_cell("Ljava/util/ArrayList$Itr;", Value::Int(0));
+            self.heap[it as usize].elems = Some(items);
+            return Ok(Value::Ref(it));
+        }
+        if cdot.ends_with("kotlin.collections.CollectionsKt__IterablesKt")
+            && name == "collectionSizeOrDefault"
+        {
+            let recv = args.first().map(|v| v.as_ref()).unwrap_or(0);
+            let n = self
+                .obj(recv)
+                .and_then(|o| o.elems.as_ref().map(|e| e.len()))
+                .unwrap_or(0);
+            return Ok(Value::Int(if n > 0 {
+                n as i32
+            } else {
+                args.get(1).map(|v| v.as_int()).unwrap_or(0)
+            }));
+        }
+        if cdot.ends_with("kotlin.collections.CollectionsKt__CollectionsKt")
+            && matches!(name.as_str(), "emptyList" | "emptyIterable" | "emptyIterator")
+        {
+            let idx = self.new_holder("Ljava/util/ArrayList;");
+            self.heap[idx as usize].elems = Some(Vec::new());
+            return Ok(Value::Ref(idx));
+        }
+        if cdot.ends_with("kotlin.collections.CollectionsKt__CollectionsKt")
+            && (name == "arrayListOf" || name.starts_with("listOf("))
+        {
+            let src = args.first().map(|v| v.as_ref()).unwrap_or(0);
+            let items = self.obj(src).and_then(|o| o.elems.clone()).unwrap_or_default();
+            let idx = self.new_holder("Ljava/util/ArrayList;");
+            self.heap[idx as usize].elems = Some(items);
+            return Ok(Value::Ref(idx));
+        }
+        if cdot.ends_with("kotlin.collections.CollectionsJVMKt")
+            && name.starts_with("listOf")
+        {
+            let idx = self.new_holder("Ljava/util/ArrayList;");
+            self.heap[idx as usize].elems = Some(vec![args.first().cloned().unwrap_or(Value::Ref(0))]);
+            return Ok(Value::Ref(idx));
+        }
+        if cdot.ends_with("kotlin.collections.MapsKt__MapsKt") && name == "emptyMap" {
+            let idx = self.new_holder("Ljava/util/HashMap;");
+            self.heap[idx as usize].elems = Some(Vec::new());
+            return Ok(Value::Ref(idx));
+        }
+        if cdot.ends_with("kotlin.collections.MapsKt__MapsJVMKt")
+            && matches!(name.as_str(), "mapOf" | "mapOf$" | "mutableMapOf" | "hashMapOf")
+        {
+            // Kotlin statics carry the varargs Object[] of Pairs after the
+            // receiver; flatten each Pair's [key, value] into the map holder.
+            let mut pairs: Vec<Value> = Vec::new();
+            for v in args {
+                let e = self.obj(v.as_ref()).and_then(|o| o.elems.clone());
+                for pair in e.unwrap_or_default() {
+                    if let Some(mut kv) = self.obj(pair.as_ref()).and_then(|o| o.elems.clone()) {
+                        kv.truncate(2);
+                        pairs.extend(kv);
+                    }
+                }
+            }
+            let idx = self.new_holder("Ljava/util/HashMap;");
+            self.heap[idx as usize].elems = Some(pairs);
+            return Ok(Value::Ref(idx));
+        }
+        if cdot.ends_with("kotlin.collections.MapsKt__MapsJVMKt") && name == "mapCapacity" {
+            return Ok(args.first().cloned().unwrap_or(Value::Int(0)));
+        }
+        if cdot.ends_with("kotlin.TuplesKt") && name == "to" {
+            let idx = self.new_holder("Lkotlin/Pair;");
+            self.heap[idx as usize].elems = Some(vec![
+                args.first().cloned().unwrap_or(Value::Ref(0)),
+                args.get(1).cloned().unwrap_or(Value::Ref(0)),
+            ]);
+            return Ok(Value::Ref(idx));
+        }
+        if cdot.ends_with("kotlin.ranges.RangesKt___RangesKt")
+            && matches!(name.as_str(), "coerceAtLeast" | "coerceAtMost")
+        {
+            let a = args.first().cloned().unwrap_or(Value::Int(0));
+            let b = args.get(1).cloned().unwrap_or(Value::Int(0));
+            let max = name == "coerceAtLeast";
+            return Ok(match &a {
+                Value::Long(_) => Value::Long(if max { a.as_long().max(b.as_long()) } else { a.as_long().min(b.as_long()) }),
+                Value::Float(_) => Value::Float(if max { a.as_f32().max(b.as_f32()) } else { a.as_f32().min(b.as_f32()) }),
+                Value::Double(_) => Value::Double(if max { a.as_f64().max(b.as_f64()) } else { a.as_f64().min(b.as_f64()) }),
+                _ => Value::Int(if max { a.as_int().max(b.as_int()) } else { a.as_int().min(b.as_int()) }),
+            });
+        }
+        if cdot.ends_with("kotlin.text.CharsKt__CharJVMKt") && name == "checkRadix" {
+            return Ok(args.first().cloned().unwrap_or(Value::Int(10)));
+        }
+
+        // kotlin.ULong stores its payload as the J. Either direction is
+        // identity; equality compares the wrapped longs.
+        if cdot.ends_with("kotlin.ULong") {
+            match (name.as_str(), args.len()) {
+                ("equals-impl0", _) => {
+                    let a = args.first().map(|v| v.as_long()).unwrap_or(0);
+                    let b = args.get(1).map(|v| v.as_long()).unwrap_or(0);
+                    return Ok(Value::Int(i32::from(a == b)));
+                }
+                ("constructor-impl", _) => {
+                    return Ok(args.first().cloned().unwrap_or(Value::Long(0)));
+                }
+                _ => {}
+            }
+        }
+        if cdot.ends_with("java.lang.Long") && name == "hashCode" {
+            let l = args.first().map(|v| v.as_long()).unwrap_or(0);
+            return Ok(Value::Int(((l ^ (l >> 32)) & 0xFFFF_FFFF) as i32));
+        }
+
+        // Enum bookkeeping. <init>(String, ordinal) is the super-constructor
+        // call every generated enum makes; remembering ordinal here is the
+        // only moment the value is observable.
+        if class == "java/lang/Enum" && name == "<init>" {
+            // Instance args are [this, name, ordinal]; reading the ordinal
+            // from args[1] stored the name reference's heap id as the ordinal.
+            let recv = args.first().map(|v| v.as_ref()).unwrap_or(0);
+            if self.obj(recv).is_some() {
+                let ord = args.get(2).map(|v| v.as_int()).unwrap_or(0);
+                let name_ref = args.get(1).cloned().unwrap_or(Value::Ref(0));
+                let heap_idx = recv as usize;
+                self.heap[heap_idx].value = Some(Value::Int(ord));
+                self.heap[heap_idx].elems = Some(vec![name_ref, Value::Int(ord)]);
+            }
+            return Ok(Value::Void);
+        }
+        if class == "java/lang/Enum" && name == "ordinal" {
+            let recv = args.first().map(|v| v.as_ref()).unwrap_or(0);
+            let ord = self
+                .obj(recv)
+                .and_then(|o| {
+                    o.value
+                        .clone()
+                        .or_else(|| o.elems.as_ref().and_then(|e| e.get(1).cloned()))
+                })
+                .map(|v| v.as_int())
+                .unwrap_or_else(|| {
+                    self.note_missing("java.lang.Enum", "ordinal-during-clinit()I");
+                    0
+                })
+                ;
+            return Ok(Value::Int(ord));
+        }
+        if cdot.ends_with("jvm.internal.Reflection") && name == "getOrCreateKotlinClass" {
+            let recv = args.first().map(|v| v.as_ref()).unwrap_or(0);
+            let represented = self.obj(recv).and_then(|o| o.represents);
+            let idx = self.new_holder("Lkotlin/reflect/KClass;");
+            if let Some(t) = represented {
+                self.heap[idx as usize].represents = Some(t);
+            }
+            return Ok(Value::Ref(idx));
+        }
+
+        // ---- frontier reached after cross-DEX resolution -------------------
+        if cdot == "android.content.res.Resources" && name == "getConfiguration" {
+            return Ok(self.service("Landroid/content/res/Configuration;"));
+        }
+        if cdot == "android.app.Activity" && name == "getWindow" {
+            return Ok(self.service("Landroid/view/Window;"));
+        }
+        if cdot == "android.app.Activity" && name == "getLastNonConfigurationInstance" {
+            return Ok(Value::Ref(0));
+        }
+        if cdot == "android.content.Intent" && name == "getExtras" {
+            return Ok(Value::Ref(0));
+        }
+        if cdot == "android.content.IntentFilter" && name == "addAction" {
+            let recv = args.first().map(|v| v.as_ref()).unwrap_or(0);
+            let act = args.get(1).cloned().unwrap_or(Value::Ref(0));
+            if let Some(o) = self.heap.get_mut(recv as usize) {
+                o.elems.get_or_insert_with(Vec::new).push(act);
+            }
+            return Ok(Value::Void);
+        }
+        if cdot == "android.content.IntentFilter" && name == "countActions" {
+            let recv = args.first().map(|v| v.as_ref()).unwrap_or(0);
+            let n = self
+                .obj(recv)
+                .and_then(|o| o.elems.as_ref().map(|e| e.len()))
+                .unwrap_or(0);
+            return Ok(Value::Int(n as i32));
+        }
+        if cdot == "java.lang.String" && name == "split" {
+            let text = self
+                .string_text(args.first().unwrap_or(&Value::Void))
+                .unwrap_or("")
+                .to_string();
+            let pat = args
+                .get(1)
+                .and_then(|v| self.string_text(v))
+                .unwrap_or("")
+                .to_string();
+            let limit = args.get(2).map(|v| v.as_int()).unwrap_or(0);
+            let mut parts: Vec<String> = if pat.is_empty() {
+                text.chars().map(|c| c.to_string()).collect()
+            } else if limit > 0 {
+                text.splitn(limit as usize, &pat).map(|s| s.to_string()).collect()
+            } else {
+                text.split(&pat).map(|s| s.to_string()).collect()
+            };
+            if limit == 0 {
+                while parts.last().map(|s| s.is_empty()).unwrap_or(false) {
+                    parts.pop();
+                }
+            }
+            let arr = self.new_array(self.type_index_for("Ljava/lang/String;"), parts.len());
+            let refs: Vec<Value> = parts.iter().map(|p| Value::Ref(self.new_string(p))).collect();
+            if let Some(o) = self.heap.get_mut(arr as usize) {
+                o.elems = Some(refs);
+            }
+            return Ok(Value::Ref(arr));
+        }
+        if cdot == "java.lang.Character" && (name == "isWhitespace" || name == "isSpaceChar") {
+            let c = char::from_u32(args.first().map(|v| v.as_int()).unwrap_or(0) as u32)
+                .unwrap_or('\0');
+            return Ok(Value::Int(i32::from(c.is_whitespace())));
+        }
+        if cdot == "java.lang.Object" && name == "equals" {
+            let eq = args.first() == args.get(1);
+            return Ok(Value::Int(i32::from(eq)));
+        }
+        if cdot == "java.util.Arrays" && name == "fill" {
+            let arr = args.first().map(|v| v.as_ref()).unwrap_or(0);
+            // (array, val) | (array, from, to, val); long val is one Value here.
+            let (from, to, val) = if args.len() >= 4 {
+                (
+                    args[1].as_int().max(0) as usize,
+                    args[2].as_int().max(0) as usize,
+                    args[3].clone(),
+                )
+            } else {
+                (0, usize::MAX, args.get(1).cloned().unwrap_or(Value::Int(0)))
+            };
+            if let Some(o) = self.heap.get_mut(arr as usize) {
+                if let Some(e) = o.elems.as_mut() {
+                    let end = to.min(e.len());
+                    for slot in e.iter_mut().skip(from.min(end)).take(end.saturating_sub(from)) {
+                        *slot = val.clone();
+                    }
+                }
+            }
+            return Ok(Value::Void);
+        }
+        if name == "toArray" && args.len() >= 2 {
+            // Collection.toArray(Object[]): copy into the caller's array.
+            let recv = args.first().map(|v| v.as_ref()).unwrap_or(0);
+            let dst = args[1].as_ref();
+            let items = self
+                .obj(recv)
+                .and_then(|o| o.elems.clone())
+                .unwrap_or_default();
+            if self.obj(dst).is_some() {
+                if let Some(e) = self.heap.get_mut(dst as usize).and_then(|o| o.elems.as_mut()) {
+                    for (slot, v) in e.iter_mut().zip(items.iter()) {
+                        *slot = v.clone();
+                    }
+                }
+            }
+            return Ok(args[1].clone());
+        }
+        if cdot == "java.lang.Class" && name == "getClassLoader" {
+            return Ok(self.service("Ljava/lang/ClassLoader;"));
+        }
+        if cdot == "java.util.ServiceLoader" && name == "load" {
+            let idx = self.new_holder("Ljava/util/ServiceLoader;");
+            self.heap[idx as usize].elems = Some(Vec::new());
+            return Ok(Value::Ref(idx));
+        }
+        if cdot == "java.lang.ClassLoader" && name == "getSystemResources" {
+            let idx = self.new_holder("Ljava/util/Vector;");
+            self.heap[idx as usize].elems = Some(Vec::new());
+            return Ok(Value::Ref(idx));
+        }
+        if cdot == "java.util.Enumeration" && name == "hasMoreElements" {
+            let recv = args.first().map(|v| v.as_ref()).unwrap_or(0);
+            let has = self
+                .obj(recv)
+                .and_then(|o| o.elems.as_ref().map(|e| !e.is_empty()))
+                .unwrap_or(false);
+            return Ok(Value::Int(i32::from(has)));
+        }
+        if cdot == "java.lang.System" && name == "getSecurityManager" {
+            return Ok(Value::Ref(0));
+        }
+        if cdot == "java.lang.System" && name == "getProperty" {
+            let key = args
+                .first()
+                .and_then(|v| self.string_text(v))
+                .unwrap_or("");
+            let val: Option<&str> = match key {
+                "os.name" => Some("Linux"),
+                "os.arch" => Some("x86_64"),
+                "os.version" => Some("6.0"),
+                "line.separator" => Some("\n"),
+                "file.separator" => Some("/"),
+                "path.separator" => Some(":"),
+                "java.version" => Some("21"),
+                "user.dir" => Some("/home"),
+                _ => None,
+            };
+            return Ok(match val {
+                Some(v) => Value::Ref(self.new_string(v)),
+                None => Value::Ref(0),
+            });
+        }
+        if cdot.ends_with("LinkedBlockingQueue") && name == "drainTo" {
+            return Ok(Value::Int(0));
+        }
+        if cdot.ends_with("slf4j.ILoggerFactory") && name == "getLogger" {
+            return Ok(self.service("Lorg/slf4j/Logger;"));
+        }
+        if cdot.ends_with("slf4j.spi.SLF4JServiceProvider") && name == "getLoggerFactory" {
+            return Ok(self.service("Lorg/slf4j/ILoggerFactory;"));
+        }
+        if cdot.contains("flow.FlowKt") && (name == "callbackFlow" || name == "flowOn") {
+            if name == "flowOn" {
+                return Ok(args.first().cloned().unwrap_or(Value::Ref(0)));
+            }
+            let idx = self.new_holder("Lkotlinx/coroutines/flow/Flow;");
+            self.heap[idx as usize].elems = Some(vec![args
+                .first()
+                .cloned()
+                .unwrap_or(Value::Ref(0))]);
+            return Ok(Value::Ref(idx));
+        }
+
+        if cdot.ends_with("colorspace.ColorSpace") && name == "getMinValue" {
+            return Ok(Value::Float(0.0));
+        }
+        if cdot.ends_with("colorspace.ColorSpace") && name == "getMaxValue" {
+            return Ok(Value::Float(1.0));
+        }
+        if cdot.ends_with("unit.Density") && name == "getDensity" {
+            return Ok(Value::Float(1.0));
+        }
+        if cdot.ends_with("ui.Modifier") && name == "all" {
+            return Ok(Value::Int(1));
+        }
+        if cdot == "java.util.Collections" && name == "singletonMap" {
+            let idx = self.new_holder("Ljava/util/HashMap;");
+            self.heap[idx as usize].elems = Some(vec![
+                args.first().cloned().unwrap_or(Value::Ref(0)),
+                args.get(1).cloned().unwrap_or(Value::Ref(0)),
+            ]);
+            return Ok(Value::Ref(idx));
+        }
+        if cdot == "java.util.Collections" && name == "singletonList" {
+            let idx = self.new_holder("Ljava/util/ArrayList;");
+            self.heap[idx as usize].elems =
+                Some(vec![args.first().cloned().unwrap_or(Value::Ref(0))]);
+            return Ok(Value::Ref(idx));
+        }
+        if cdot == "java.util.Arrays" && name == "asList" {
+            let src = args.first().map(|v| v.as_ref()).unwrap_or(0);
+            let items = self.obj(src).and_then(|o| o.elems.clone()).unwrap_or_default();
+            let idx = self.new_holder("Ljava/util/ArrayList;");
+            self.heap[idx as usize].elems = Some(items);
+            return Ok(Value::Ref(idx));
+        }
+        if cdot == "android.graphics.Color" && name == "argb" {
+            let a = args.first().map(|v| v.as_int()).unwrap_or(0);
+            let r = args.get(1).map(|v| v.as_int()).unwrap_or(0);
+            let g = args.get(2).map(|v| v.as_int()).unwrap_or(0);
+            let b = args.get(3).map(|v| v.as_int()).unwrap_or(0);
+            return Ok(Value::Int((a << 24) | (r << 16) | (g << 8) | b));
+        }
+        if cdot == "java.lang.Object" && name == "clone" {
+            return Ok(args.first().cloned().unwrap_or(Value::Ref(0)));
+        }
+        if cdot == "java.lang.Class" && name == "newInstance" {
+            let recv = args.first().map(|v| v.as_ref()).unwrap_or(0);
+            let (dex, t) = self
+                .obj(recv)
+                .map(|o| (o.dex, o.represents.unwrap_or(o.class_idx)))
+                .unwrap_or((self.cur, NO_INDEX));
+            if t == NO_INDEX {
+                return Ok(Value::Ref(0));
+            }
+            let saved = self.cur;
+            self.cur = dex;
+            let idx = self.alloc(t);
+            if let Some((d, enc, m)) = self.lookup(dex, t, "<init>", None) {
+                if enc.code_off != 0 {
+                    let _ = self.exec_resolved(d, enc, m, vec![Value::Ref(idx)], 1);
+                }
+            }
+            self.cur = saved;
+            return Ok(Value::Ref(idx));
+        }
+        if cdot == "java.lang.Class"
+            && matches!(name.as_str(), "isInterface" | "isLocalClass" | "isAnonymousClass")
+        {
+            return Ok(Value::Int(0));
+        }
+        if cdot == "java.lang.Class" && name == "isArray" {
+            let recv = args.first().map(|v| v.as_ref()).unwrap_or(0);
+            let is_arr = self.obj(recv).map(|o| {
+                o.represents
+                    .map(|t| {
+                        self.dexes
+                            .get(o.dex)
+                            .map(|d| d.type_name(t).starts_with('['))
+                            .unwrap_or(false)
+                    })
+                    .unwrap_or(false)
+            });
+            return Ok(Value::Int(i32::from(is_arr.unwrap_or(false))));
+        }
+        if cdot == "java.lang.ClassLoader" && name == "getResources" {
+            let idx = self.new_holder("Ljava/util/Vector;");
+            self.heap[idx as usize].elems = Some(Vec::new());
+            return Ok(Value::Ref(idx));
+        }
+        if cdot.ends_with("SaveableStateRegistry") && name == "consumeRestored" {
+            return Ok(Value::Ref(0));
+        }
+        if cdot == "android.os.Looper" && name == "getMainLooper" {
+            return Ok(self.service("Landroid/os/Looper;"));
+        }
+        if cdot == "android.os.Looper" && name == "getThread" {
+            return Ok(self.service("Ljava/lang/Thread;"));
+        }
+        if cdot == "java.util.Locale" && name == "forLanguageTag" {
+            let tag = args
+                .first()
+                .and_then(|v| self.string_text(v))
+                .unwrap_or("en")
+                .to_string();
+            let idx = self.new_holder("Ljava/util/Locale;");
+            self.heap[idx as usize].string = Some(tag);
+            return Ok(Value::Ref(idx));
+        }
+        if cdot.ends_with("content.Context") && name == "registerReceiver" {
+            return Ok(Value::Ref(0));
+        }
+        if cdot == "kotlin.jvm.functions.Function2" && name == "invoke" {
+            // Receiver is a lambda object args[0]; run its own invoke(a, b).
+            let recv = args.first().map(|v| v.as_ref()).unwrap_or(0);
+            if let Some(o) = self.obj(recv).map(|o| (o.dex, o.class_idx)) {
+                for sig in [
+                    "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
+                    "(Ljava/lang/Object;Ljava/lang/Object;)V",
+                ] {
+                    if let Some((d, enc, m)) = self.lookup(o.0, o.1, "invoke", Some(sig)) {
+                        let mut call: Vec<Value> = vec![Value::Ref(recv)];
+                        call.extend(args.iter().skip(1).cloned());
+                        return Ok(self.exec_resolved(d, enc, m, call, 1).unwrap_or(Value::Ref(0)));
+                    }
+                }
+            }
+            return Ok(Value::Ref(0));
+        }
+
+        if cdot == "java.lang.ClassLoader" && name == "loadClass" {
+            let name_arg = args.last().and_then(|v| self.string_text(v)).unwrap_or("").to_string();
+            let desc = if name_arg.starts_with('[') {
+                name_arg.clone()
+            } else {
+                format!("L{};", name_arg.replace('.', "/"))
+            };
+            let (dex, t) = self
+                .resolve_class_any(&desc)
+                .unwrap_or_else(|| (self.cur, self.type_index_for(&desc)));
+            let saved = self.cur;
+            self.cur = dex;
+            let r = self.new_class_object(t);
+            self.cur = saved;
+            return Ok(Value::Ref(r));
+        }
+        if cdot == "java.lang.Class" && name == "getDeclaredMethod" {
+            let idx = self.new_holder("Ljava/lang/reflect/Method;");
+            self.heap[idx as usize].elems = Some(vec![
+                args.get(1).cloned().unwrap_or(Value::Ref(0)),
+                args.get(2).cloned().unwrap_or(Value::Ref(0)),
+            ]);
+            return Ok(Value::Ref(idx));
+        }
+        if cdot.ends_with("reflect.Method") && name == "getModifiers" {
+            return Ok(Value::Int(1));
+        }
+        if cdot.ends_with("reflect.Method") && name == "getReturnType" {
+            let t = self.type_index_for("Ljava/lang/Object;");
+            return Ok(Value::Ref(self.new_class_object(t)));
+        }
+        if cdot == "java.lang.reflect.Modifier" && name.starts_with("is") {
+            let flags = args.first().map(|v| v.as_int()).unwrap_or(0);
+            let bit = match name.as_str() {
+                "isPublic" => 0x0001,
+                "isPrivate" => 0x0002,
+                "isProtected" => 0x0004,
+                "isStatic" => 0x0008,
+                "isFinal" => 0x0010,
+                "isSynchronized" => 0x0020,
+                "isVolatile" => 0x0040,
+                "isTransient" => 0x0080,
+                "isNative" => 0x0100,
+                "isInterface" => 0x0200,
+                "isAbstract" => 0x0400,
+                "isStrict" => 0x0800,
+                _ => 0,
+            };
+            return Ok(Value::Int(i32::from(flags & bit != 0)));
+        }
+        if cdot == "android.util.Log" && name.len() == 1 {
+            let msg = args
+                .get(1)
+                .and_then(|v| self.string_text(v))
+                .unwrap_or("");
+            return Ok(Value::Int(msg.len() as i32));
+        }
+
+        if cdot.ends_with("flow.Flow") && name == "collect" {
+            // A flow with a modelled value (StateFlow cell) emits it once;
+            // any other flow emits null and then suspends forever, which is
+            // what an upstream that never produces looks like to the caller:
+            // the COROUTINE_SUSPENDED sentinel, not a completed Unit.
+            let recv = args.first().map(|v| v.as_ref()).unwrap_or(0);
+            let collector = args.get(1).cloned().unwrap_or(Value::Ref(0));
+            let cont = args.get(2).cloned().unwrap_or(Value::Ref(0));
+            let mut value = self.cell_value(recv);
+            if value.as_ref() == self.stateflow_null() {
+                value = Value::Ref(0);
+            }
+            if collector.as_ref() != 0 {
+                if let Some(o) = self.obj(collector.as_ref()).map(|o| (o.dex, o.class_idx)) {
+                    if let Some((d, enc, m)) = self.lookup(
+                        o.0,
+                        o.1,
+                        "emit",
+                        Some("(Ljava/lang/Object;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;"),
+                    ) {
+                        let _ = self.exec_resolved(
+                            d,
+                            enc,
+                            m,
+                            vec![collector.clone(), value, cont],
+                            1,
+                        );
+                    }
+                }
+            }
+            return Ok(Value::Ref(self.suspended));
+        }
+
+        if cdot.ends_with("preference.Preferences") && name == "get" {
+            return Ok(Value::Ref(0));
         }
 
         // Nothing matched: this is Android framework surface we don't model.
