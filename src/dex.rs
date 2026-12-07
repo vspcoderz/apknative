@@ -418,6 +418,9 @@ impl Dex {
                 r.u16()?;
             }
             for _ in 0..tries_size {
+                // try_item is {u32 start_addr, u16 insn_count, u16 handler_off}
+                // (8 bytes) -- start_addr is a full word, unlike the u16
+                // fields around it.
                 tries.push(TryItem {
                     start_addr: r.u32()?,
                     insn_count: r.u16()?,

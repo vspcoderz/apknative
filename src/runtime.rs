@@ -2,6 +2,7 @@
 //! plus a handful of built-in shims for core library methods.
 
 use crate::dex::*;
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -331,6 +332,129 @@ pub enum Task {
     Resume(u32, u32),
 }
 
+/// Superclass links for framework types that never appear as class defs in
+/// an app DEX. Without these, `catch (IOException)` cannot match a thrown
+/// `FileNotFoundException`, because the walk has no dex superclass to follow
+/// past the framework boundary. Descriptors are in slashed form.
+fn framework_superclass(desc: &str) -> Option<&'static str> {
+    let sup = match desc {
+        "Ljava/io/FileNotFoundException;" => "Ljava/io/IOException;",
+        "Ljava/io/InterruptedIOException;" | "Ljava/io/SyncFailedException;" => {
+            "Ljava/io/IOException;"
+        }
+        "Ljava/io/IOException;" => "Ljava/lang/Exception;",
+        "Ljava/net/ConnectException;" | "Ljava/net/SocketException;" => "Ljava/io/IOException;",
+        "Ljava/net/UnknownHostException;" | "Ljava/net/ProtocolException;"
+        | "Ljava/net/MalformedURLException;" | "Ljava/net/SocketTimeoutException;" => {
+            "Ljava/io/IOException;"
+        }
+        "Ljava/util/concurrent/TimeoutException;" => "Ljava/lang/Exception;",
+        "Ljava/text/ParseException;" => "Ljava/lang/Exception;",
+        "Lorg/json/JSONException;" => "Ljava/lang/Exception;",
+        "Landroid/os/RemoteException;" => "Ljava/lang/Exception;",
+        "Landroid/os/DeadSystemException;" => "Landroid/os/RemoteException;",
+        "Ljava/lang/ReflectiveOperationException;" => "Ljava/lang/Exception;",
+        "Ljava/lang/ClassNotFoundException;" | "Ljava/lang/NoSuchMethodException;"
+        | "Ljava/lang/NoSuchFieldException;" | "Ljava/lang/InstantiationException;"
+        | "Ljava/lang/IllegalAccessException;" => "Ljava/lang/ReflectiveOperationException;",
+        "Ljava/lang/reflect/InvocationTargetException;" => {
+            "Ljava/lang/ReflectiveOperationException;"
+        }
+        "Ljava/lang/RuntimeException;" => "Ljava/lang/Exception;",
+        "Ljava/lang/NullPointerException;" | "Ljava/lang/IllegalArgumentException;"
+        | "Ljava/lang/IllegalStateException;" | "Ljava/lang/UnsupportedOperationException;"
+        | "Ljava/lang/ClassCastException;" | "Ljava/lang/ArithmeticException;"
+        | "Ljava/lang/NoSuchElementException;"
+        | "Ljava/util/ConcurrentModificationException;"
+        | "Landroid/view/WindowManager$BadTokenException;" => "Ljava/lang/RuntimeException;",
+        "Ljava/lang/NumberFormatException;" => "Ljava/lang/IllegalArgumentException;",
+        "Ljava/lang/IndexOutOfBoundsException;" => "Ljava/lang/RuntimeException;",
+        "Ljava/lang/ArrayIndexOutOfBoundsException;"
+        | "Ljava/lang/StringIndexOutOfBoundsException;" => "Ljava/lang/IndexOutOfBoundsException;",
+        "Ljava/lang/Exception;" => "Ljava/lang/Throwable;",
+        "Ljava/lang/Error;" => "Ljava/lang/Throwable;",
+        "Ljava/lang/OutOfMemoryError;" | "Ljava/lang/StackOverflowError;"
+        | "Ljava/lang/AssertionError;" | "Ljava/lang/LinkageError;" => "Ljava/lang/Error;",
+        "Ljava/lang/IncompatibleClassChangeError;" => "Ljava/lang/LinkageError;",
+        // (LinkageError itself is covered by the group arm above.)
+        "Ljava/lang/AbstractMethodError;" | "Ljava/lang/NoSuchFieldError;"
+        | "Ljava/lang/NoSuchMethodError;" | "Ljava/lang/UnsatisfiedLinkError;" => {
+            "Ljava/lang/IncompatibleClassChangeError;"
+        }
+        "Ljava/lang/Throwable;" => "Ljava/lang/Object;",
+        // Kotlin's stdlib exceptions extend the JDK ones.
+        "Lkotlin/io/FileAlreadyExistsException;" => "Ljava/io/IOException;",
+        "Lkotlin/io/FileSystemException;" => "Ljava/io/IOException;",
+        _ => {
+            // Unknown java.lang *Exception is a RuntimeException in the vast
+            // majority of cases; unknown *Error is an Error.
+            if desc.starts_with("Ljava/lang/") && desc.ends_with("Exception;") {
+                return Some("Ljava/lang/RuntimeException;");
+            }
+            if desc.starts_with("Ljava/lang/") && desc.ends_with("Error;") {
+                return Some("Ljava/lang/Error;");
+            }
+            return None;
+        }
+    };
+    Some(sup)
+}
+
+/// Feature strings a Chromium WebView provider publishes from
+/// `WebViewProviderFactoryBoundaryInterface.getSupportedFeatures()`.
+/// androidx.webkit caches this list and tests each feature's provider-side
+/// name against it (`WebViewFeatureInternal.isSupportedByWebView`), so an
+/// empty or null answer makes every feature look absent. The list includes
+/// the names and `:version`-suffixed forms the library checks for, plus the
+/// boundary method names themselves.
+fn webview_supported_features() -> &'static [&'static str] {
+    &[
+        "WEB_MESSAGE_LISTENER",
+        "DOCUMENT_START_SCRIPT",
+        "DOCUMENT_START_SCRIPT:1",
+        "VISUAL_STATE_CALLBACK",
+        "OFF_SCREEN_PRERASTER",
+        "SAFE_BROWSING_ENABLE",
+        "DISABLED_ACTION_MODE_MENU_ITEMS",
+        "START_SAFE_BROWSING",
+        "SAFE_BROWSING_WHITELIST",
+        "SAFE_BROWSING_ALLOWLIST",
+        "SAFE_BROWSING_PRIVACY_POLICY_URL",
+        "SERVICE_WORKER_BASIC_USAGE",
+        "SERVICE_WORKER_CACHE_MODE",
+        "SERVICE_WORKER_CONTENT_ACCESS",
+        "SERVICE_WORKER_FILE_ACCESS",
+        "SERVICE_WORKER_BLOCK_NETWORK_LOADS",
+        "SERVICE_WORKER_SHOULD_INTERCEPT_REQUEST",
+        "FORCE_DARK",
+        "FORCE_DARK_STRATEGY",
+        "FORCE_DARK_BEHAVIOR",
+        "PROXY_OVERRIDE_REVERSE_BYPASS",
+        "GET_VARIATIONS_HEADER",
+        "GET_COOKIE_INFO",
+        "ENTERPRISE_AUTHENTICATION_APP_LINK_POLICY",
+        "REQUESTED_WITH_HEADER_ALLOW_LIST",
+        "USER_AGENT_METADATA",
+        "MULTI_PROFILE",
+        "ATTRIBUTION_BEHAVIOR",
+        "ATTRIBUTION_REGISTRATION_BEHAVIOR",
+        "WEBVIEW_MEDIA_INTEGRITY_API_STATUS",
+        "WEBVIEW_INTEGRITY_API_STATUS",
+        "MUTE_AUDIO",
+        "WEB_AUTHENTICATION",
+        "SPECULATIVE_LOADING",
+        "SPECULATIVE_LOADING_STATUS",
+        "BACK_FORWARD_CACHE",
+        // Boundary method names, for features keyed by method instead.
+        "addWebMessageListener",
+        "addDocumentStartJavaScript",
+        "createWebView",
+        "getSupportedFeatures",
+        "getStatics",
+        "visualStateCallback",
+    ]
+}
+
 pub struct Runtime {
     /// Every DEX in the APK. A class hierarchy routinely spans files — in a
     /// real app the Activity lives in `classes2.dex` while its superclass is
@@ -442,6 +566,68 @@ pub struct Runtime {
     assets: HashMap<String, Vec<u8>>,
     /// The app's private storage, as `Context.getFilesDir` reports it.
     data_dir: std::path::PathBuf,
+    /// Captured `android.webkit.WebView` shells, keyed by heap ref. The
+    /// interpreter records what the app asked the WebView to do (loadUrl,
+    /// evaluateJavascript, JS interfaces, settings); `browser.rs` replays
+    /// that into a real Linux browser for pixels. See `WebViewState`.
+    pub webviews: HashMap<u32, WebViewState>,
+    /// WebSettings holder ref -> owning WebView ref, so a setter on the
+    /// settings object lands on the right shell.
+    settings_owner: HashMap<u32, u32>,
+    /// The most recently loaded WebView (the one a screenshot should use).
+    last_webview: u32,
+    /// `addDocumentStartJavaScript` scripts captured from the Chromium
+    /// support-library boundary, in call order (process-wide, like the
+    /// boundary objects themselves).
+    pub document_start_scripts: Vec<String>,
+    /// `addWebMessageListener` names captured from the boundary: these are
+    /// `window.<name>` JS interfaces on the modern path.
+    pub web_message_listeners: Vec<String>,
+    /// Runnables handed to `Handler.post`, drained only on an explicit page
+    /// simulation (`--simulate-page` / `screenshot`). Recording instead of
+    /// running them inline keeps lifecycle behaviour unchanged for apps
+    /// that post in a loop.
+    posted_runnables: VecDeque<u32>,
+    /// The APK's package name from its manifest, for `getPackageName`.
+    pub package_name: String,
+    // Memoisation caches. Class/type/field resolution used to re-scan every
+    // DEX table (with a fresh String allocation per comparison) on each
+    // call; these turn the hot paths into one hash lookup. Contents are
+    // pure functions of the immutable DEX set, so they never go stale.
+    class_cache: RefCell<HashMap<String, Option<(usize, TypeIdx)>>>,
+    type_cache: RefCell<Vec<HashMap<String, TypeIdx>>>,
+    field_cache: RefCell<Vec<HashMap<String, HashMap<String, Option<FieldIdx>>>>>,
+    field_key_cache: RefCell<Vec<HashMap<FieldIdx, String>>>,
+}
+
+/// What an app asked one `WebView` to do, captured at the shim boundary.
+///
+/// A WebView-backed app (Wynk is the archetype: one Activity, one WebView,
+/// one URL) has its entire UI in the browser engine. The interpreter can
+/// run all of the app's own setup bytecode, but the pixels were always the
+/// missing half -- so the setup is recorded verbatim here and replayed
+/// into Chromium/WebKit on Linux by `browser.rs`.
+#[derive(Clone, Default)]
+pub struct WebViewState {
+    pub url: Option<String>,
+    pub history: Vec<String>,
+    /// `loadData`/`loadDataWithBaseURL` payload, when the app loads markup
+    /// instead of a URL.
+    pub html: Option<String>,
+    pub html_base_url: Option<String>,
+    pub settings_ref: u32,
+    pub user_agent: Option<String>,
+    pub java_script_enabled: bool,
+    pub dom_storage_enabled: bool,
+    /// Every other WebSettings setter we saw, name -> rendered argument.
+    pub settings_fields: HashMap<String, String>,
+    pub js_interfaces: Vec<String>,
+    pub document_start_scripts: Vec<String>,
+    pub evaluated_scripts: Vec<String>,
+    pub background_color: Option<i32>,
+    /// Heap ref of the installed `WebViewClient`, for page simulation.
+    pub client: u32,
+    pub chrome_client: u32,
 }
 
 /// One open byte stream: the bytes and how far they have been read.
@@ -480,6 +666,243 @@ impl Runtime {
             streams: HashMap::new(),
             assets: HashMap::new(),
             data_dir: std::env::temp_dir().join("apknative-data"),
+            webviews: HashMap::new(),
+            settings_owner: HashMap::new(),
+            last_webview: 0,
+            document_start_scripts: Vec::new(),
+            web_message_listeners: Vec::new(),
+            posted_runnables: VecDeque::new(),
+            package_name: String::new(),
+            class_cache: RefCell::new(HashMap::new()),
+            type_cache: RefCell::new(Vec::new()),
+            field_cache: RefCell::new(Vec::new()),
+            field_key_cache: RefCell::new(Vec::new()),
+        }
+    }
+
+    /// Instructions executed so far (for progress/timing reports).
+    pub fn steps_executed(&self) -> u64 {
+        STEPS.load(Ordering::Relaxed)
+    }
+
+    /// The app's manifest package, set by the CLI before launch.
+    pub fn set_package_name(&mut self, pkg: String) {
+        self.package_name = pkg;
+    }
+
+    /// Allocate an `android.net.Uri` carrying the parsed parts of `raw`.
+    fn new_uri(&mut self, raw: &str) -> u32 {
+        let r = self.new_holder("Landroid/net/Uri;");
+        let (scheme, rest) = match raw.split_once(':') {
+            Some((s, rest))
+                if !s.is_empty()
+                    && s.chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+                    && rest.starts_with("//") =>
+            {
+                (s.to_string(), rest.to_string())
+            }
+            _ => (String::new(), raw.to_string()),
+        };
+        let mut authority = String::new();
+        let mut host = String::new();
+        let mut port: i32 = -1;
+        let mut remainder = rest.clone();
+        if let Some(stripped) = remainder.strip_prefix("//") {
+            let end = stripped.find(['/', '?', '#']).unwrap_or(stripped.len());
+            authority = stripped[..end].to_string();
+            remainder = stripped[end..].to_string();
+            let hostport = authority.rsplit('@').next().unwrap_or(&authority);
+            match hostport.rsplit_once(':') {
+                Some((h, p)) if p.parse::<i32>().is_ok() => {
+                    host = h.to_string();
+                    port = p.parse().unwrap_or(-1);
+                }
+                _ => host = hostport.to_string(),
+            }
+        }
+        let (no_frag, fragment) = match remainder.split_once('#') {
+            Some((a, b)) => (a.to_string(), Some(b.to_string())),
+            None => (remainder.clone(), None),
+        };
+        let (path, query) = match no_frag.split_once('?') {
+            Some((a, b)) => (a.to_string(), Some(b.to_string())),
+            None => (no_frag, None),
+        };
+        let parts: Vec<(&str, Option<String>)> = vec![
+            ("scheme", if scheme.is_empty() { None } else { Some(scheme) }),
+            ("host", if host.is_empty() { None } else { Some(host) }),
+            ("authority", if authority.is_empty() { None } else { Some(authority) }),
+            ("path", Some(path)),
+            ("query", query),
+            ("fragment", fragment),
+            ("full", Some(raw.to_string())),
+        ];
+        for (part, value) in parts {
+            let v = match value {
+                Some(s) => {
+                    let sr = self.new_string(&s);
+                    Value::Ref(sr)
+                }
+                None => Value::Ref(0),
+            };
+            if let Some(o) = self.heap.get_mut(r as usize) {
+                o.fields.insert(format!("android.net.Uri:{part}"), v);
+            }
+        }
+        if let Some(o) = self.heap.get_mut(r as usize) {
+            o.fields
+                .insert("android.net.Uri:port".into(), Value::Int(port));
+            o.string = Some(raw.to_string());
+        }
+        r
+    }
+
+    fn uri_full(&self, r: u32) -> Option<String> {
+        self.heap
+            .get(r as usize)
+            .and_then(|o| o.fields.get("android.net.Uri:full"))
+            .and_then(|v| self.string_text(v))
+            .map(str::to_string)
+    }
+
+    /// Deliver a value to a `ValueCallback` the way Android's async
+    /// `evaluateJavascript` would.
+    fn call_on_receive_value(&mut self, cb: u32, val: u32) {
+        let Some((dex, ci)) = self.obj(cb).map(|o| (o.dex, o.class_idx)) else {
+            return;
+        };
+        if let Some((d, enc, m)) = self.lookup(dex, ci, "onReceiveValue", None) {
+            if enc.code_off != 0 {
+                let _ =
+                    self.exec_resolved(d, enc, m, vec![Value::Ref(cb), Value::Ref(val)], 0);
+            }
+        }
+    }
+
+    /// The WebView a screenshot should render: the last one the app loaded
+    /// a URL (or data) into, falling back to any that did.
+    pub fn primary_webview(&self) -> Option<(u32, WebViewState)> {
+        if self.last_webview != 0 {
+            if let Some(s) = self.webviews.get(&self.last_webview) {
+                if s.url.is_some() || s.html.is_some() {
+                    return Some((self.last_webview, s.clone()));
+                }
+            }
+        }
+        self.webviews
+            .iter()
+            .find(|(_, s)| s.url.is_some() || s.html.is_some())
+            .map(|(k, v)| (*k, v.clone()))
+    }
+
+    /// One line per captured WebView, for CLI reporting.
+    pub fn webview_summary(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut refs: Vec<u32> = self.webviews.keys().copied().collect();
+        refs.sort_unstable();
+        for r in refs {
+            let s = &self.webviews[&r];
+            out.push(format!(
+                "WebView #{r}: url={} ua={:?} js={} dom_storage={} interfaces={:?} \
+                 document_start_scripts={} evaluated_scripts={} client={}",
+                s.url.as_deref().unwrap_or("<none>"),
+                s.user_agent,
+                s.java_script_enabled,
+                s.dom_storage_enabled,
+                s.js_interfaces,
+                s.document_start_scripts.len(),
+                s.evaluated_scripts.len(),
+                s.client,
+            ));
+        }
+        if !self.document_start_scripts.is_empty() {
+            out.push(format!(
+                "document-start scripts (boundary): {}",
+                self.document_start_scripts.len()
+            ));
+        }
+        if !self.web_message_listeners.is_empty() {
+            out.push(format!(
+                "web-message listeners: {:?}",
+                self.web_message_listeners
+            ));
+        }
+        out
+    }
+
+    /// Drive the installed `WebViewClient`s the way a real page load would
+    /// (`onPageStarted` then `onPageFinished` for the captured URL), then
+    /// drain runnables the app posted to its Handler. This is what makes
+    /// the app's own `evaluateJavascript(documentStartScript)` in
+    /// `onPageStarted` actually execute -- under our interpreter instead of
+    /// a browser -- so the script is captured from real bytecode.
+    ///
+    /// Returns how many scripts `evaluateJavascript` captured during the
+    /// simulation. Callback failures are swallowed: a client that throws
+    /// on a synthetic load must not abort the run that already succeeded.
+    pub fn simulate_webview_page_load(&mut self) -> usize {
+        let before: usize = self.webviews.values().map(|s| s.evaluated_scripts.len()).sum();
+        let targets: Vec<(u32, u32, String)> = self
+            .webviews
+            .iter()
+            .filter_map(|(w, s)| s.url.clone().map(|u| (*w, s.client, u)))
+            .collect();
+        for (wv, client, url) in targets {
+            if client == 0 {
+                continue;
+            }
+            let url_ref = self.new_string(&url);
+            for phase in ["onPageStarted", "onPageFinished"] {
+                self.invoke_webview_client(client, wv, url_ref, phase);
+            }
+        }
+        self.run_posted_runnables();
+        let after: usize = self.webviews.values().map(|s| s.evaluated_scripts.len()).sum();
+        after.saturating_sub(before)
+    }
+
+    fn invoke_webview_client(&mut self, client: u32, wv: u32, url_ref: u32, phase: &str) {
+        let Some((dex, ci)) = self.obj(client).map(|o| (o.dex, o.class_idx)) else {
+            return;
+        };
+        let Some((d, enc, m)) = self.lookup(dex, ci, phase, None) else {
+            return;
+        };
+        if enc.code_off == 0 {
+            return;
+        }
+        // (WebView, String, Bitmap): the bitmap is null before first paint.
+        let _ = self.exec_resolved(
+            d,
+            enc,
+            m,
+            vec![
+                Value::Ref(client),
+                Value::Ref(wv),
+                Value::Ref(url_ref),
+                Value::Ref(0),
+            ],
+            0,
+        );
+    }
+
+    /// Run runnables recorded from `Handler.post` (bounded, errors ignored).
+    fn run_posted_runnables(&mut self) {
+        let mut ran = 0usize;
+        while let Some(r) = self.posted_runnables.pop_front() {
+            ran += 1;
+            if ran > 1000 {
+                break;
+            }
+            let Some((dex, ci)) = self.obj(r).map(|o| (o.dex, o.class_idx)) else {
+                continue;
+            };
+            if let Some((d, enc, m)) = self.lookup(dex, ci, "run", None) {
+                if enc.code_off != 0 {
+                    let _ = self.exec_resolved(d, enc, m, vec![Value::Ref(r)], 0);
+                }
+            }
         }
     }
 
@@ -526,6 +949,9 @@ impl Runtime {
     /// first reference makes every cross-DEX static call look unresolvable, so
     /// the DEX that actually defines the class wins; references are the fallback.
     fn resolve_class_any(&self, descriptor: &str) -> Option<(usize, TypeIdx)> {
+        if let Some(hit) = self.class_cache.borrow().get(descriptor) {
+            return *hit;
+        }
         let mut reference: Option<(usize, TypeIdx)> = None;
         for (i, dex) in self.dexes.iter().enumerate() {
             if let Some(pos) = dex
@@ -534,13 +960,17 @@ impl Runtime {
                 .position(|&s| dex.string(s) == descriptor)
             {
                 if dex.class_def(pos as TypeIdx).is_some() {
-                    return Some((i, pos as TypeIdx));
+                    reference = Some((i, pos as TypeIdx));
+                    break;
                 }
                 if reference.is_none() {
                     reference = Some((i, pos as TypeIdx));
                 }
             }
         }
+        self.class_cache
+            .borrow_mut()
+            .insert(descriptor.to_string(), reference);
         reference
     }
 
@@ -1056,6 +1486,43 @@ impl Runtime {
         idx
     }
 
+    /// Java `equals` for the values collections actually compare: strings
+    /// by content (a `HashSet<String>` built from one set of String objects
+    /// and queried with another is the androidx.webkit feature list), boxed
+    /// primitives by payload, everything else by identity.
+    fn value_eq(&self, a: &Value, b: &Value) -> bool {
+        if a == b {
+            return true;
+        }
+        let (sa, sb) = (self.string_text(a), self.string_text(b));
+        if sa.is_some() || sb.is_some() {
+            return sa == sb;
+        }
+        if let (Value::Ref(x), Value::Ref(y)) = (a, b) {
+            if let (Some(ox), Some(oy)) = (self.obj(*x), self.obj(*y)) {
+                let cx = self.dexes[ox.dex].class_name(ox.class_idx).to_string();
+                let cy = self.dexes[oy.dex].class_name(oy.class_idx).to_string();
+                let boxed = matches!(
+                    cx.rsplit('.').next(),
+                    Some(
+                        "Integer"
+                            | "Long"
+                            | "Boolean"
+                            | "Character"
+                            | "Byte"
+                            | "Short"
+                            | "Double"
+                            | "Float"
+                    )
+                );
+                if boxed && cx == cy {
+                    return ox.value.is_some() && ox.value == oy.value;
+                }
+            }
+        }
+        false
+    }
+
     fn string_text(&self, v: &Value) -> Option<&str> {
         match v {
             // A reference the heap doesn't actually contain means the code
@@ -1069,32 +1536,84 @@ impl Runtime {
     }
 
     pub fn type_index_for(&self, descriptor: &str) -> TypeIdx {
-        self.d()
+        let cur = self.cur;
+        {
+            let cache = self.type_cache.borrow();
+            if let Some(by_dex) = cache.get(cur) {
+                if let Some(&hit) = by_dex.get(descriptor) {
+                    return hit;
+                }
+            }
+        }
+        let hit = self
+            .d()
             .types
             .iter()
             .position(|&s| self.d().string(s) == descriptor)
             .map(|i| i as TypeIdx)
-            .unwrap_or(NO_INDEX)
+            .unwrap_or(NO_INDEX);
+        let mut cache = self.type_cache.borrow_mut();
+        while cache.len() <= cur {
+            cache.push(HashMap::new());
+        }
+        cache[cur].insert(descriptor.to_string(), hit);
+        hit
     }
 
     fn find_field(&self, class_desc: &str, name: &str) -> Option<FieldIdx> {
-        self.d()
+        let cur = self.cur;
+        {
+            let cache = self.field_cache.borrow();
+            if let Some(by_dex) = cache.get(cur) {
+                if let Some(by_class) = by_dex.get(class_desc) {
+                    if let Some(&hit) = by_class.get(name) {
+                        return hit;
+                    }
+                }
+            }
+        }
+        let hit = self
+            .d()
             .fields
             .iter()
             .position(|f| {
                 self.d().type_name(f.class as TypeIdx) == class_desc
                     && self.d().string(f.name) == name
             })
-            .map(|i| i as FieldIdx)
+            .map(|i| i as FieldIdx);
+        let mut cache = self.field_cache.borrow_mut();
+        while cache.len() <= cur {
+            cache.push(HashMap::new());
+        }
+        cache[cur]
+            .entry(class_desc.to_string())
+            .or_default()
+            .insert(name.to_string(), hit);
+        hit
     }
 
     fn field_key(&self, fidx: FieldIdx) -> String {
+        let cur = self.cur;
+        {
+            let cache = self.field_key_cache.borrow();
+            if let Some(by_dex) = cache.get(cur) {
+                if let Some(hit) = by_dex.get(&fidx) {
+                    return hit.clone();
+                }
+            }
+        }
         let f = &self.d().fields[fidx as usize];
-        format!(
+        let key = format!(
             "{}:{}",
             self.d().type_name(f.class as TypeIdx),
             self.d().string(f.name)
-        )
+        );
+        let mut cache = self.field_key_cache.borrow_mut();
+        while cache.len() <= cur {
+            cache.push(HashMap::new());
+        }
+        cache[cur].insert(fidx, key.clone());
+        key
     }
 
     /// Run a class's `<clinit>` the first time the class is touched, the way
@@ -2645,11 +3164,22 @@ fn arith(&self, op: u8, x: Value, y: Value, is_long: bool) -> Value {
                 }
                 Value::Ref(l)
             }
-            // androidx.webkit's feature detection walks WebView internals we
-            // have no engine for, and throws "Unknown feature" when it finds
-            // none. Reporting every feature unsupported sends the app down
-            // its plain loadUrl path, which is the one that needs no engine.
-            ("androidx/webkit/WebViewFeature", "isFeatureSupported") => Value::Int(0),
+            // androidx.webkit's feature detection walks the provider's
+            // supported-feature list (see the getSupportedFeatures shim).
+            // Answer from that same list: the features our Chromium-backed
+            // WebView captures and replays are supported; anything else
+            // still reports unsupported so the app takes its fallback,
+            // which is the plain loadUrl path.
+            ("androidx/webkit/WebViewFeature", "isFeatureSupported") => {
+                let fname = args
+                    .first()
+                    .and_then(|v| self.string_text(v))
+                    .unwrap_or("")
+                    .to_string();
+                Value::Int(i32::from(
+                    webview_supported_features().contains(&fname.as_str()),
+                ))
+            }
             // android.content.Context. These have no real answer without a
             // system server, but stable non-null placeholders keep callers off
             // their own null paths.
@@ -2665,7 +3195,14 @@ fn arith(&self, op: u8, x: Value, y: Value, is_long: bool) -> Value {
                         .unwrap_or_default();
                     Value::Ref(self.service_descriptor(&n))
                 }
-                "getPackageName" => Value::Ref(self.new_string("org.fdroid")),
+                "getPackageName" => {
+                    let pkg = if self.package_name.is_empty() {
+                        "com.example.apknative".to_string()
+                    } else {
+                        self.package_name.clone()
+                    };
+                    Value::Ref(self.new_string(&pkg))
+                }
                 // ComponentActivity's constructor null-checks these before it
                 // stores them, so returning null aborts startup with a
                 // NullPointerException rather than anything useful. Keyed per
@@ -3319,17 +3856,32 @@ fn arith(&self, op: u8, x: Value, y: Value, is_long: bool) -> Value {
 
     /// Is heap ref `r` an instance of the class named `desc`? Walks the
     /// object's own DEX, because its class index means nothing in another.
+    ///
+    /// Framework exception classes (`java.io.IOException` and friends) are
+    /// not defined in any app DEX, so the walk leaves the DEX at the first
+    /// framework type and would never reach the `IOException` an app is
+    /// actually catching. `framework_superclass` supplies those links.
     fn is_instance_named(&self, r: u32, desc: &str) -> bool {
         let Some(o) = self.obj(r) else { return false };
-        let dex = &self.dexes[o.dex];
-        let mut cur = o.class_idx;
-        while cur != NO_INDEX {
-            if dex.type_name(cur) == desc {
+        let mut name = self.dexes[o.dex].type_name(o.class_idx).to_string();
+        for _ in 0..64 {
+            if name == desc {
                 return true;
             }
-            match dex.class_def(cur) {
-                Some(cd) => cur = cd.superclass_idx,
-                None => break,
+            let resolved = self.resolve_class_any(&name);
+            let next = resolved
+                .and_then(|(d, t)| {
+                    let cd = self.dexes[d].class_def(t)?;
+                    if cd.superclass_idx == NO_INDEX {
+                        None
+                    } else {
+                        Some(self.dexes[d].type_name(cd.superclass_idx).to_string())
+                    }
+                })
+                .or_else(|| framework_superclass(&name).map(str::to_string));
+            match next {
+                Some(n) => name = n,
+                None => return false,
             }
         }
         false
@@ -3862,21 +4414,520 @@ fn obj(&self, r: u32) -> Option<&Object> {
             self.streams.insert(r, Stream { data, pos: 0 });
             return Ok(Value::Ref(r));
         }
-        // The WebView is the app's whole UI, but its pixels come from a
-        // browser engine this runtime does not have. Getters return stable
-        // holders so the setup code keeps going; setters and loadUrl fall
-        // through to the default void return.
-        if cdot == "android.webkit.WebView" && name == "getSettings" {
-            let s = self.new_holder("Landroid/webkit/WebSettings;");
-            return Ok(Value::Ref(s));
+        // ---- android.net.Uri ---------------------------------------------
+        // Host/scheme checks gate real app paths (Wynk's `X/q.d(Uri)` decides
+        // whether to inject its bridge script), so a Uri has to answer as
+        // the URI it was parsed from, not as a null.
+        if cdot == "android.net.Uri" {
+            let recv = args.first().map(|v| v.as_ref()).unwrap_or(0);
+            match name.as_str() {
+                "parse" => {
+                    let raw = args
+                        .first()
+                        .and_then(|v| self.string_text(v))
+                        .unwrap_or("")
+                        .to_string();
+                    let r = self.new_uri(&raw);
+                    return Ok(Value::Ref(r));
+                }
+                "fromFile" => {
+                    let p = args
+                        .first()
+                        .and_then(|v| self.file_path(v.as_ref()))
+                        .unwrap_or_default();
+                    let r = self.new_uri(&format!("file://{p}"));
+                    return Ok(Value::Ref(r));
+                }
+                "getScheme" | "getHost" | "getPath" | "getQuery" | "getFragment"
+                | "getAuthority" | "getEncodedPath" | "getEncodedQuery" => {
+                    let part = match name.as_str() {
+                        "getScheme" => "scheme",
+                        "getHost" => "host",
+                        "getPath" | "getEncodedPath" => "path",
+                        "getQuery" | "getEncodedQuery" => "query",
+                        "getFragment" => "fragment",
+                        _ => "authority",
+                    };
+                    let key = format!("android.net.Uri:{part}");
+                    let v = self
+                        .heap
+                        .get(recv as usize)
+                        .and_then(|o| o.fields.get(&key))
+                        .cloned()
+                        .unwrap_or(Value::Ref(0));
+                    // Android returns null for an absent query/fragment.
+                    return Ok(v);
+                }
+                "getPort" => {
+                    let v = self
+                        .heap
+                        .get(recv as usize)
+                        .and_then(|o| o.fields.get("android.net.Uri:port"))
+                        .cloned()
+                        .unwrap_or(Value::Int(-1));
+                    return Ok(v);
+                }
+                "getLastPathSegment" => {
+                    let p = self
+                        .heap
+                        .get(recv as usize)
+                        .and_then(|o| o.fields.get("android.net.Uri:path"))
+                        .and_then(|v| self.string_text(v))
+                        .unwrap_or("")
+                        .to_string();
+                    let last = p.rsplit('/').next().unwrap_or("").to_string();
+                    let s = self.new_string(&last);
+                    return Ok(Value::Ref(s));
+                }
+                "getPathSegments" => {
+                    let p = self
+                        .heap
+                        .get(recv as usize)
+                        .and_then(|o| o.fields.get("android.net.Uri:path"))
+                        .and_then(|v| self.string_text(v))
+                        .unwrap_or("")
+                        .to_string();
+                    let list = self.new_holder("Ljava/util/ArrayList;");
+                    let mut elems = Vec::new();
+                    for seg in p.split('/').filter(|s| !s.is_empty()) {
+                        let s = self.new_string(seg);
+                        elems.push(Value::Ref(s));
+                    }
+                    self.heap[list as usize].elems = Some(elems);
+                    return Ok(Value::Ref(list));
+                }
+                "getQueryParameter" => {
+                    let q = self
+                        .heap
+                        .get(recv as usize)
+                        .and_then(|o| o.fields.get("android.net.Uri:query"))
+                        .and_then(|v| self.string_text(v))
+                        .unwrap_or("")
+                        .to_string();
+                    let want = args
+                        .get(1)
+                        .and_then(|v| self.string_text(v))
+                        .unwrap_or("")
+                        .to_string();
+                    let mut found: Option<String> = None;
+                    for pair in q.split('&') {
+                        if let Some((k, v)) = pair.split_once('=') {
+                            if k == want {
+                                found = Some(v.to_string());
+                            }
+                        }
+                    }
+                    return Ok(match found {
+                        Some(f) => {
+                            let s = self.new_string(&f);
+                            Value::Ref(s)
+                        }
+                        None => Value::Ref(0),
+                    });
+                }
+                "toString" | "toSafeString" => {
+                    let full = self
+                        .heap
+                        .get(recv as usize)
+                        .and_then(|o| o.fields.get("android.net.Uri:full"))
+                        .cloned()
+                        .unwrap_or(Value::Ref(0));
+                    return Ok(full);
+                }
+                "equals" => {
+                    let a = self
+                        .heap
+                        .get(recv as usize)
+                        .and_then(|o| o.fields.get("android.net.Uri:full"))
+                        .and_then(|v| self.string_text(v))
+                        .unwrap_or("")
+                        .to_string();
+                    let b = args
+                        .get(1)
+                        .and_then(|v| self.string_text(v))
+                        .unwrap_or("")
+                        .to_string();
+                    let b = if b.is_empty() {
+                        args.get(1)
+                            .and_then(|v| self.uri_full(v.as_ref()))
+                            .unwrap_or_default()
+                    } else {
+                        b
+                    };
+                    return Ok(Value::Int(i32::from(a == b && !a.is_empty())));
+                }
+                "hashCode" => {
+                    let full = self.uri_full(recv).unwrap_or_default();
+                    let mut h: i32 = 0;
+                    for c in full.encode_utf16() {
+                        h = h.wrapping_mul(31).wrapping_add(c as i32);
+                    }
+                    return Ok(Value::Int(h));
+                }
+                _ => {}
+            }
         }
-        if cdot == "android.webkit.WebSettings" && name == "getUserAgentString" {
-            let s = self.new_string("Mozilla/5.0 (Linux; Android 14; apknative) AppleWebKit/537.36");
-            return Ok(Value::Ref(s));
+        // Handler.post records the Runnable for an explicit page simulation
+        // instead of running it inline (see posted_runnables).
+        if cdot == "android.os.Handler" && (name == "post" || name == "postDelayed") {
+            if let Some(r) = args.get(1).map(|v| v.as_ref()) {
+                if r != 0 {
+                    self.posted_runnables.push_back(r);
+                }
+            }
+            return Ok(Value::Int(1));
+        }
+
+        // ---- WebView shell -------------------------------------------------
+        // The WebView holds the app's whole UI, but its pixels come from a
+        // browser engine this runtime does not have. What it can do -- and
+        // now does -- is record the app's own setup verbatim (URL, settings
+        // incl. the exact user-agent the app built, JS interfaces, injected
+        // scripts, the installed WebViewClient) into WebViewState, so
+        // browser.rs can replay it into a real Linux Chromium and produce
+        // actual pixels. Getters answer from that recorded state.
+        if cdot == "android.webkit.WebView" {
+            let recv = args.first().map(|v| v.as_ref()).unwrap_or(0);
+            match name.as_str() {
+                "<init>" => {
+                    if recv != 0 {
+                        self.webviews.entry(recv).or_default();
+                    }
+                    return Ok(Value::Void);
+                }
+                "setWebContentsDebuggingEnabled" => return Ok(Value::Void),
+                "getSettings" => {
+                    let existing = self
+                        .webviews
+                        .get(&recv)
+                        .map(|s| s.settings_ref)
+                        .unwrap_or(0);
+                    if existing != 0 {
+                        return Ok(Value::Ref(existing));
+                    }
+                    // One stable settings object per WebView: a fresh holder
+                    // per call silently dropped every setter the app made.
+                    let s = self.new_holder("Landroid/webkit/WebSettings;");
+                    self.settings_owner.insert(s, recv);
+                    self.webviews.entry(recv).or_default().settings_ref = s;
+                    return Ok(Value::Ref(s));
+                }
+                "loadUrl" | "postUrl" => {
+                    let u = args
+                        .get(1)
+                        .and_then(|v| self.string_text(v))
+                        .map(str::to_string);
+                    if recv != 0 {
+                        let st = self.webviews.entry(recv).or_default();
+                        if let Some(u) = &u {
+                            st.url = Some(u.clone());
+                            st.history.push(u.clone());
+                        }
+                        self.last_webview = recv;
+                    }
+                    return Ok(Value::Void);
+                }
+                "loadDataWithBaseURL" => {
+                    let base = args
+                        .get(1)
+                        .and_then(|v| self.string_text(v))
+                        .map(str::to_string);
+                    let data = args
+                        .get(2)
+                        .and_then(|v| self.string_text(v))
+                        .map(str::to_string);
+                    if recv != 0 {
+                        let st = self.webviews.entry(recv).or_default();
+                        st.html = data;
+                        st.html_base_url = base.clone();
+                        if let Some(b) = &base {
+                            if !b.is_empty() {
+                                st.url = Some(b.clone());
+                                st.history.push(b.clone());
+                            }
+                        }
+                        self.last_webview = recv;
+                    }
+                    return Ok(Value::Void);
+                }
+                "loadData" => {
+                    let data = args
+                        .get(1)
+                        .and_then(|v| self.string_text(v))
+                        .map(str::to_string);
+                    if recv != 0 {
+                        let st = self.webviews.entry(recv).or_default();
+                        st.html = data;
+                        self.last_webview = recv;
+                    }
+                    return Ok(Value::Void);
+                }
+                "evaluateJavascript" => {
+                    if let Some(script) = args.get(1).and_then(|v| self.string_text(v)) {
+                        let script = script.to_string();
+                        if recv != 0 {
+                            self.webviews
+                                .entry(recv)
+                                .or_default()
+                                .evaluated_scripts
+                                .push(script);
+                        }
+                        self.last_webview = if recv != 0 { recv } else { self.last_webview };
+                    }
+                    // Android is async: the callback later receives the JSON
+                    // result. Answering "null" immediately keeps apps that
+                    // read it off their null path.
+                    if let Some(cb) = args.get(2).map(|v| v.as_ref()) {
+                        if cb != 0 {
+                            let null = self.new_string("null");
+                            self.call_on_receive_value(cb, null);
+                        }
+                    }
+                    return Ok(Value::Void);
+                }
+                "addJavascriptInterface" => {
+                    let iname = args
+                        .get(2)
+                        .and_then(|v| self.string_text(v))
+                        .map(str::to_string);
+                    if let Some(iname) = iname {
+                        if recv != 0 {
+                            let st = self.webviews.entry(recv).or_default();
+                            if !st.js_interfaces.contains(&iname) {
+                                st.js_interfaces.push(iname);
+                            }
+                        }
+                    }
+                    return Ok(Value::Void);
+                }
+                "setWebViewClient" => {
+                    if recv != 0 {
+                        self.webviews.entry(recv).or_default().client =
+                            args.get(1).map(|v| v.as_ref()).unwrap_or(0);
+                    }
+                    return Ok(Value::Void);
+                }
+                "setWebChromeClient" => {
+                    if recv != 0 {
+                        self.webviews.entry(recv).or_default().chrome_client =
+                            args.get(1).map(|v| v.as_ref()).unwrap_or(0);
+                    }
+                    return Ok(Value::Void);
+                }
+                "setBackgroundColor" => {
+                    if recv != 0 {
+                        self.webviews.entry(recv).or_default().background_color =
+                            Some(args.get(1).map(|v| v.as_int()).unwrap_or(0));
+                    }
+                    return Ok(Value::Void);
+                }
+                "getUrl" => {
+                    let u = self.webviews.get(&recv).and_then(|s| s.url.clone());
+                    return Ok(match u {
+                        Some(u) => {
+                            let s = self.new_string(&u);
+                            Value::Ref(s)
+                        }
+                        None => Value::Ref(0),
+                    });
+                }
+                "getTitle" => {
+                    let s = self.new_string("");
+                    return Ok(Value::Ref(s));
+                }
+                "canGoBack" => {
+                    let n = self.webviews.get(&recv).map(|s| s.history.len()).unwrap_or(0);
+                    return Ok(Value::Int(i32::from(n > 1)));
+                }
+                "canGoForward" => return Ok(Value::Int(0)),
+                "goBack" => {
+                    if let Some(st) = self.webviews.get_mut(&recv) {
+                        st.history.pop();
+                        st.url = st.history.last().cloned();
+                    }
+                    return Ok(Value::Void);
+                }
+                "clearHistory" => {
+                    if let Some(st) = self.webviews.get_mut(&recv) {
+                        st.history.clear();
+                    }
+                    return Ok(Value::Void);
+                }
+                "reload" | "goForward" | "stopLoading" | "onResume" | "onPause"
+                | "destroy" | "clearCache" | "clearFormData" | "pauseTimers"
+                | "resumeTimers" | "setRendererPriorityPolicy" => {
+                    return Ok(Value::Void)
+                }
+                _ => {}
+            }
+        }
+        if cdot == "android.webkit.WebSettings" {
+            let recv = args.first().map(|v| v.as_ref()).unwrap_or(0);
+            let owner = self.settings_owner.get(&recv).copied().unwrap_or(recv);
+            match name.as_str() {
+                "getUserAgentString" => {
+                    let ua = self
+                        .webviews
+                        .get(&owner)
+                        .and_then(|s| s.user_agent.clone())
+                        .unwrap_or_else(|| {
+                            "Mozilla/5.0 (Linux; Android 14; apknative) \
+                             AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Mobile Safari/537.36"
+                                .to_string()
+                        });
+                    let s = self.new_string(&ua);
+                    return Ok(Value::Ref(s));
+                }
+                "setUserAgentString" => {
+                    let ua = args
+                        .get(1)
+                        .and_then(|v| self.string_text(v))
+                        .map(str::to_string);
+                    self.webviews.entry(owner).or_default().user_agent = ua;
+                    return Ok(Value::Void);
+                }
+                "setJavaScriptEnabled" => {
+                    self.webviews.entry(owner).or_default().java_script_enabled =
+                        args.get(1).map(|v| v.as_int()).unwrap_or(0) != 0;
+                    return Ok(Value::Void);
+                }
+                "getJavaScriptEnabled" => {
+                    let b = self
+                        .webviews
+                        .get(&owner)
+                        .map(|s| s.java_script_enabled)
+                        .unwrap_or(false);
+                    return Ok(Value::Int(i32::from(b)));
+                }
+                "setDomStorageEnabled" => {
+                    self.webviews.entry(owner).or_default().dom_storage_enabled =
+                        args.get(1).map(|v| v.as_int()).unwrap_or(0) != 0;
+                    return Ok(Value::Void);
+                }
+                "getDomStorageEnabled" => {
+                    let b = self
+                        .webviews
+                        .get(&owner)
+                        .map(|s| s.dom_storage_enabled)
+                        .unwrap_or(false);
+                    return Ok(Value::Int(i32::from(b)));
+                }
+                _ if name.starts_with("set") => {
+                    let rendered = match args.get(1) {
+                        Some(v) => self.describe(v),
+                        None => String::new(),
+                    };
+                    self.webviews
+                        .entry(owner)
+                        .or_default()
+                        .settings_fields
+                        .insert(name.to_string(), rendered);
+                    return Ok(Value::Void);
+                }
+                _ if name.starts_with("get") => {
+                    // SupportZoom defaults true on Android; other boolean
+                    // getters default false. Either way: a modelled answer
+                    // beats falling through to a type-confused default.
+                    let v = if name.contains("SupportZoom") { 1 } else { 0 };
+                    return Ok(Value::Int(v));
+                }
+                _ => {}
+            }
+        }
+        // java.lang.reflect.Proxy: a dynamic proxy's methods are answered by
+        // its InvocationHandler, which for the Chromium boundary interfaces
+        // is exactly the builtin() boundary handling below. So the proxy
+        // object is typed as the requested interface (first array element)
+        // and the handler is remembered on it -- invoke-interface on it then
+        // resolves (or falls through) as that interface. Without this,
+        // androidx.webkit's provider factory is a null receiver and its
+        // getSupportedFeatures() answer is a null array, so every WebKit
+        // feature check in every app reports "unsupported".
+        if cdot == "java.lang.reflect.Proxy" && name == "newProxyInstance" {
+            // Static: args are (ClassLoader, Class[], InvocationHandler).
+            let handler = args.get(2).cloned().unwrap_or(Value::Ref(0));
+            let ifaces = args
+                .get(1)
+                .and_then(|v| self.heap.get(v.as_ref() as usize))
+                .and_then(|o| o.elems.clone())
+                .unwrap_or_default();
+            let desc = ifaces.first().and_then(|c| {
+                let co = self.heap.get(c.as_ref() as usize)?;
+                let t = co.represents?;
+                Some(self.dexes[co.dex].type_name(t).to_string())
+            });
+            let p = match &desc {
+                Some(d) => self.new_holder(d),
+                None => self.new_holder("Ljava/lang/Object;"),
+            };
+            if let Some(o) = self.heap.get_mut(p as usize) {
+                o.fields.insert("proxy:handler".into(), handler);
+            }
+            return Ok(Value::Ref(p));
+        }
+        // The Chromium support-library boundary behind androidx.webkit.
+        // Apps call it when WebViewFeature reports support; capture the
+        // document-start script / web-message listener instead of dying in
+        // Proxy construction, and hand back a harmless holder.
+        if cdot.contains("support_lib_boundary") {
+            if name == "getSupportedFeatures" {
+                // The provider feature list androidx.webkit caches in a
+                // static set and tests every feature's provider-method name
+                // against. Our boundary is backed by a real Chromium (see
+                // browser.rs), so the features we capture and replay --
+                // web-message listeners and document-start scripts, plus the
+                // metadata Chromium publishes in the same list -- are
+                // genuinely supported here.
+                let feats = webview_supported_features();
+                let t = self.type_index_for("Ljava/lang/String;");
+                let a = self.new_array(t, feats.len());
+                let mut elems = Vec::with_capacity(feats.len());
+                for f in feats {
+                    let s = self.new_string(f);
+                    elems.push(Value::Ref(s));
+                }
+                self.heap[a as usize].elems = Some(elems);
+                return Ok(Value::Ref(a));
+            }
+            if name == "getStatics" {
+                let h = self.new_holder(
+                    "Lorg/chromium/support_lib_boundary/StaticsBoundaryInterface;",
+                );
+                return Ok(Value::Ref(h));
+            }
+            match name.as_str() {
+                "addDocumentStartJavaScript" => {
+                    if let Some(script) = args.get(1).and_then(|v| self.string_text(v)) {
+                        let script = script.to_string();
+                        if !self.document_start_scripts.contains(&script) {
+                            self.document_start_scripts.push(script);
+                        }
+                    }
+                    let h = self.new_holder("Ljava/lang/reflect/InvocationHandler;");
+                    return Ok(Value::Ref(h));
+                }
+                "addWebMessageListener" => {
+                    if let Some(n) = args.get(1).and_then(|v| self.string_text(v)) {
+                        let n = n.to_string();
+                        if !self.web_message_listeners.contains(&n) {
+                            self.web_message_listeners.push(n);
+                        }
+                    }
+                    return Ok(Value::Void);
+                }
+                "createWebView" => {
+                    let h = self
+                        .new_holder("Lorg/chromium/support_lib_boundary/WebViewProviderBoundaryInterface;");
+                    return Ok(Value::Ref(h));
+                }
+                _ => {}
+            }
         }
         if cdot == "android.webkit.CookieManager" && name == "getInstance" {
-            let c = self.new_holder("Landroid/webkit/CookieManager;");
-            return Ok(Value::Ref(c));
+            // Stable per process: a fresh holder per call loses every cookie
+            // decision the app made through the previous one.
+            let c = self.service("Landroid/webkit/CookieManager;");
+            return Ok(c);
         }
         if cdot == "org.json.JSONObject" && name == "quote" {
             // org.json is framework surface on Android, not app code. The
@@ -3923,7 +4974,10 @@ fn obj(&self, r: u32) -> Option<&Object> {
             return Ok(Value::Int(argb as i32));
         }
 
-        if name == "<init>" {
+        // java.util collection constructors are handled by the collections
+        // block below (copy constructors must copy). This blanket arm used
+        // to shadow it, leaving every `new HashSet<>(collection)` empty.
+        if name == "<init>" && !class.starts_with("java/util/") {
             // A throwable's message is the only part of an uncaught exception
             // that says what actually went wrong. Keep it so exception_text
             // can report it instead of just the class name.
@@ -4086,13 +5140,78 @@ fn obj(&self, r: u32) -> Option<&Object> {
                         .unwrap_or("");
                     return Ok(Value::Int(if a.ends_with(b) { 1 } else { 0 }));
                 }
-                "indexOf" => {
-                    let a = me.unwrap_or_default();
-                    let b = self
-                        .string_text(args.get(1).unwrap_or(&Value::Void))
-                        .unwrap_or("");
-                    let p = a.find(b).map(|x| x as i32).unwrap_or(-1);
-                    return Ok(Value::Int(p));
+                "indexOf" | "lastIndexOf" => {
+                    // The fromIndex overloads matter: Kotlin's replace()
+                    // loop is `indexOf(target, lastIndex)` advancing
+                    // lastIndex each round. Ignoring fromIndex found the
+                    // same match forever and the loop never terminated.
+                    let a: Vec<char> = me.unwrap_or_default().chars().collect();
+                    let from_raw = if args.len() >= 3 {
+                        args[2].as_int()
+                    } else if name == "lastIndexOf" {
+                        a.len() as i32
+                    } else {
+                        0
+                    };
+                    let found: i32 = if sig.contains("(I") || sig.starts_with("indexOf(I")
+                        || sig.starts_with("lastIndexOf(I")
+                    {
+                        // (int codePoint[, int from]) forms.
+                        let ch = char::from_u32(args[1].as_int() as u32);
+                        let from = from_raw.max(0) as usize;
+                        let mut hit: Option<usize> = None;
+                        if let Some(ch) = ch {
+                            if name == "indexOf" {
+                                hit = (from..a.len()).find(|&i| a[i] == ch);
+                            } else {
+                                let hi = (from.max(0) as usize).min(a.len().saturating_sub(1));
+                                hit = (0..=hi.min(a.len().saturating_sub(1)))
+                                    .rev()
+                                    .find(|&i| a[i] == ch);
+                            }
+                        }
+                        hit.map(|i| i as i32).unwrap_or(-1)
+                    } else {
+                        let b: Vec<char> = self
+                            .string_text(args.get(1).unwrap_or(&Value::Void))
+                            .unwrap_or("")
+                            .chars()
+                            .collect();
+                        if b.is_empty() {
+                            if name == "indexOf" {
+                                (from_raw.max(0) as usize).min(a.len()) as i32
+                            } else {
+                                (from_raw.max(0) as usize).min(a.len()) as i32
+                            }
+                        } else if a.len() < b.len() {
+                            -1
+                        } else if name == "indexOf" {
+                            let from = (from_raw.max(0) as usize).min(a.len());
+                            let mut hit = -1i32;
+                            let mut i = from;
+                            while i + b.len() <= a.len() {
+                                if a[i..i + b.len()] == b[..] {
+                                    hit = i as i32;
+                                    break;
+                                }
+                                i += 1;
+                            }
+                            hit
+                        } else {
+                            let from = (from_raw.max(0) as usize).min(a.len() - b.len());
+                            let mut hit = -1i32;
+                            let mut i = from as i32;
+                            while i >= 0 {
+                                if a[i as usize..i as usize + b.len()] == b[..] {
+                                    hit = i;
+                                    break;
+                                }
+                                i -= 1;
+                            }
+                            hit
+                        }
+                    };
+                    return Ok(Value::Int(found));
                 }
                 "hashCode" => {
                     let s = me.unwrap_or_default();
@@ -4475,37 +5594,54 @@ fn obj(&self, r: u32) -> Option<&Object> {
             let is_set = class.contains("/Set") || class.contains("HashSet");
             let is_map = class.contains("/Map") || class.contains("HashMap");
 
-            // Constructors take no meaningful action for our purposes; the
-            // payload is initialised lazily by ensure_holder.
             if name == "<init>" {
                 let idx = self.ensure_holder(recv, &class);
-                let _ = idx;
+                // Copy constructors (HashSet(Collection), ArrayList(Collection),
+                // LinkedHashMap(Map), ...): the source payload is the whole
+                // point -- androidx.webkit builds its supported-feature set
+                // exactly this way (`new HashSet<>(Arrays.asList(factory
+                // .getSupportedFeatures()))`), and ignoring the argument
+                // left it permanently empty.
+                if let Some(src) = args.get(1).map(|v| v.as_ref()) {
+                    if src != 0 && src as usize != idx as usize {
+                        if let Some(elems) =
+                            self.obj(src).and_then(|o| o.elems.clone())
+                        {
+                            if let Some(e) = self.heap[idx as usize].elems.as_mut() {
+                                e.clear();
+                                e.extend(elems);
+                            }
+                        }
+                    }
+                }
                 return Ok(Value::Void);
             }
 
             match (name.as_str(), is_map) {
                 ("add", false) => {
                     let idx = self.ensure_holder(recv, &class);
-                    let mut added = true;
-                    if let Some(e) = self.heap[idx as usize].elems.as_mut() {
-                        if is_set {
-                            // Sets reject duplicates; compare by identity.
-                            added = !e.contains(&a1);
-                            if added {
-                                e.push(a1);
-                            }
-                        } else {
-                            e.push(a1);
-                        }
+                    // Sets reject duplicates. Equality is Java's: strings
+                    // by content, not heap identity.
+                    let exists = is_set
+                        && self.heap[idx as usize]
+                            .elems
+                            .as_ref()
+                            .map(|e| e.iter().any(|x| self.value_eq(x, &a1)))
+                            .unwrap_or(false);
+                    if exists {
+                        return Ok(Value::Int(0));
                     }
-                    return Ok(Value::Int(i32::from(added)));
+                    if let Some(e) = self.heap[idx as usize].elems.as_mut() {
+                        e.push(a1);
+                    }
+                    return Ok(Value::Int(1));
                 }
                 ("get", true) => {
                     let idx = self.ensure_holder(recv, &class);
                     if let Some(e) = self.heap[idx as usize].elems.as_ref() {
                         let mut i = 0;
                         while i + 1 < e.len() {
-                            if e[i] == a1 {
+                            if self.value_eq(&e[i], &a1) {
                                 return Ok(e[i + 1].clone());
                             }
                             i += 2;
@@ -4516,15 +5652,27 @@ fn obj(&self, r: u32) -> Option<&Object> {
                 ("put", true) => {
                     let idx = self.ensure_holder(recv, &class);
                     let a2 = args.get(2).cloned().unwrap_or(Value::Void);
-                    if let Some(e) = self.heap[idx as usize].elems.as_mut() {
-                        let mut i = 0;
-                        while i + 1 < e.len() {
-                            if e[i] == a1 {
-                                let old = std::mem::replace(&mut e[i + 1], a2);
-                                return Ok(old);
+                    let existing_pos = self.heap[idx as usize]
+                        .elems
+                        .as_ref()
+                        .map(|e| {
+                            let mut i = 0;
+                            while i + 1 < e.len() {
+                                if self.value_eq(&e[i], &a1) {
+                                    return Some(i + 1);
+                                }
+                                i += 2;
                             }
-                            i += 2;
+                            None
+                        })
+                        .unwrap_or(None);
+                    if let Some(pos) = existing_pos {
+                        if let Some(e) = self.heap[idx as usize].elems.as_mut() {
+                            let old = std::mem::replace(&mut e[pos], a2);
+                            return Ok(old);
                         }
+                    }
+                    if let Some(e) = self.heap[idx as usize].elems.as_mut() {
                         e.push(a1);
                         e.push(a2);
                     }
@@ -4535,16 +5683,22 @@ fn obj(&self, r: u32) -> Option<&Object> {
                     let hit = self.heap[idx as usize]
                         .elems
                         .as_ref()
-                        .map(|e| e.contains(&a1))
+                        .map(|e| e.iter().any(|x| self.value_eq(x, &a1)))
                         .unwrap_or(false);
                     return Ok(Value::Int(i32::from(hit)));
                 }
                 ("remove", _) => {
                     let idx = self.ensure_holder(recv, &class);
+                    let pos = self.heap[idx as usize]
+                        .elems
+                        .as_ref()
+                        .and_then(|e| e.iter().position(|x| self.value_eq(x, &a1)));
                     let mut removed = Value::Ref(0);
-                    if let Some(e) = self.heap[idx as usize].elems.as_mut() {
-                        if let Some(p) = e.iter().position(|x| *x == a1) {
-                            removed = e.remove(p);
+                    if let Some(p) = pos {
+                        if let Some(e) = self.heap[idx as usize].elems.as_mut() {
+                            if p < e.len() {
+                                removed = e.remove(p);
+                            }
                         }
                     }
                     return Ok(removed);
@@ -4554,7 +5708,7 @@ fn obj(&self, r: u32) -> Option<&Object> {
                     if let Some(e) = self.heap[idx as usize].elems.as_ref() {
                         let mut i = 0;
                         while i + 1 < e.len() {
-                            if e[i] == a1 {
+                            if self.value_eq(&e[i], &a1) {
                                 return Ok(e[i + 1].clone());
                             }
                             i += 2;
@@ -4587,15 +5741,25 @@ fn obj(&self, r: u32) -> Option<&Object> {
                     let src = args.get(1).map(|v| v.as_ref()).unwrap_or(0);
                     let pairs = self.obj(src).and_then(|o| o.elems.clone()).unwrap_or_default();
                     let idx = self.ensure_holder(recv, &class);
-                    if let Some(e) = self.heap[idx as usize].elems.as_mut() {
-                        let mut i = 0;
-                        while i + 1 < pairs.len() {
-                            if !e.iter().any(|x| *x == pairs[i]) {
-                                e.push(pairs[i].clone());
-                                e.push(pairs[i + 1].clone());
-                            }
-                            i += 2;
+                    let current = self.heap[idx as usize]
+                        .elems
+                        .clone()
+                        .unwrap_or_default();
+                    let mut to_add: Vec<Value> = Vec::new();
+                    let mut i = 0;
+                    while i + 1 < pairs.len() {
+                        let known = current
+                            .iter()
+                            .chain(to_add.iter())
+                            .any(|x| self.value_eq(x, &pairs[i]));
+                        if !known {
+                            to_add.push(pairs[i].clone());
+                            to_add.push(pairs[i + 1].clone());
                         }
+                        i += 2;
+                    }
+                    if let Some(e) = self.heap[idx as usize].elems.as_mut() {
+                        e.extend(to_add);
                     }
                     return Ok(Value::Void);
                 }

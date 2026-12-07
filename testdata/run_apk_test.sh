@@ -59,7 +59,7 @@ expected=(
   "resources stable = true"
   "service stable = true"
   "distinct services differ = true"
-  "package = org.fdroid"
+  "package = com.example.demo"
 )
 
 fail=0

@@ -1,0 +1,135 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-and-test:
+    name: build + test (Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install system libraries (eframe/X11/Wayland)
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q \
+            libxkbcommon-dev libxkbcommon-x11-dev \
+            libwayland-dev libegl1-mesa-dev libgl1-mesa-dev \
+            libx11-dev libxcb1-dev libxcursor-dev libxi-dev \
+            libxrandr-dev libxinerama-dev libxss-dev libxtst-dev
+
+      - name: Install Rust (stable)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build (release)
+        run: cargo build --release --locked
+
+      - name: Smoke-test the CLI
+        run: |
+          ./target/release/apknative --help
+          test -x ./target/release/apknative
+
+      - name: Fetch d8 (for the JVM-parity test suite)
+        run: |
+          mkdir -p "$HOME/android-tools"
+          curl -fsSL -o "$HOME/android-tools/r8.jar" \
+            "https://dl.google.com/dl/android/maven2/com/android/tools/r8/9.4.14/r8-9.4.14.jar"
+
+      - name: JVM-parity tests (testdata/run_tests.sh)
+        run: ./testdata/run_tests.sh
+
+      - name: End-to-end APK launch test (testdata/run_apk_test.sh)
+        run: ./testdata/run_apk_test.sh
+
+      - name: Upload binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: apknative-linux-x86_64
+          path: target/release/apknative
+          retention-days: 90
+
+  screenshot-proof:
+    name: screenshot proof (Wynk APK)
+    needs: build-and-test
+    # Advisory: depends on the live site and a browser download, so a
+    # failure here does not block the build job above. The PNG is uploaded
+    # as an artifact either way when it succeeds.
+    continue-on-error: true
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: apknative-linux-x86_64
+          path: dist
+
+      - name: Make binary executable
+        run: chmod +x dist/apknative
+
+      - name: Install headless Chromium (Playwright)
+        run: |
+          python3 -m pip install --quiet playwright
+          python3 -m playwright install --with-deps --only-shell chromium
+
+      - name: Download the Wynk APK
+        run: |
+          curl -fsSL -o wynk.apk \
+            "https://music.yesitsblake.xyz/downloads/wynk-music-0.2.1-android.apk"
+
+      - name: Run it and take the screenshot
+        run: |
+          ./dist/apknative screenshot wynk.apk wynk-screenshot.png
+          test -s wynk-screenshot.png
+          python3 - <<'PY'
+          data = open("wynk-screenshot.png", "rb").read()
+          assert data[:8] == b"\x89PNG\r\n\x1a\n", "not a PNG"
+          w = int.from_bytes(data[16:20], "big")
+          h = int.from_bytes(data[20:24], "big")
+          print(f"screenshot: {w}x{h}, {len(data)} bytes")
+          assert (w, h) == (412, 915)
+          PY
+
+      - name: Upload screenshot
+        uses: actions/upload-artifact@v4
+        with:
+          name: wynk-screenshot
+          path: wynk-screenshot.png
+          retention-days: 90
+
+  release:
+    name: GitHub release (tags)
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build-and-test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: apknative-linux-x86_64
+          path: dist
+
+      - name: Package
+        run: |
+          chmod +x dist/apknative
+          tar -czf apknative-linux-x86_64.tar.gz -C dist apknative
+          sha256sum apknative-linux-x86_64.tar.gz > apknative-linux-x86_64.tar.gz.sha256
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            apknative-linux-x86_64.tar.gz
+            apknative-linux-x86_64.tar.gz.sha256
+          generate_release_notes: true
