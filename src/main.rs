@@ -1,5 +1,6 @@
 mod axml;
 mod dex;
+mod gui;
 mod runtime;
 mod verify;
 mod zip;
@@ -14,6 +15,7 @@ const USAGE: &str = "\
 apknative — run Android apps without an emulator
 
 USAGE:
+  apknative gui                            open a window to add and run APKs
   apknative run <file.apk|classes.dex> [--entry <Class.method>]
   apknative manifest <file.apk>            show AndroidManifest.xml
   apknative info <file.apk>
@@ -27,6 +29,16 @@ NOTES:
 
 fn main() -> ExitCode {
     let argv: Vec<String> = env::args().collect();
+    // The GUI takes no arguments; everything else needs at least a target.
+    if argv.len() == 2 && argv[1] == "gui" {
+        return match gui::run_gui() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("error: {e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     if argv.len() < 3 {
         print!("{USAGE}");
         return ExitCode::from(2);
@@ -115,6 +127,22 @@ fn cmd_run(path: &str, rest: &[String]) -> Result<(), String> {
         .collect::<Result<_, _>>()?;
     let n = parsed.len();
     let mut rt = Runtime::new(parsed);
+    // Give the runtime the app's assets and a private files directory, so
+    // AssetManager.open and Context.getFilesDir answer with real data.
+    if let Source::Apk(z) = &src {
+        let mut assets = std::collections::HashMap::new();
+        for name in z.names()? {
+            if let Some(rel) = name.strip_prefix("assets/") {
+                assets.insert(rel.to_string(), z.read(&name)?);
+            }
+        }
+        rt.set_assets(assets);
+        let stem = std::path::Path::new(path)
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "app".into());
+        rt.set_data_dir(std::env::temp_dir().join("apknative-data").join(stem));
+    }
 
     if let Some(spec) = entry {
         let (cls, meth) = spec

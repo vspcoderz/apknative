@@ -141,6 +141,39 @@ impl Value {
     }
 }
 
+/// How interpretation stops.
+///
+/// A Java exception is not a failure: app bytecode catches most of them, and
+/// each code item carries the try ranges and handlers that say where. A thrown
+/// object travels up the Rust call stack until a frame whose current pc falls
+/// inside a matching try range resumes execution at its handler. Anything
+/// else is fatal and ends the run.
+pub enum Trap {
+    Throw(Value),
+    Fatal(String),
+}
+
+impl From<String> for Trap {
+    fn from(s: String) -> Trap {
+        Trap::Fatal(s)
+    }
+}
+
+impl From<&str> for Trap {
+    fn from(s: &str) -> Trap {
+        Trap::Fatal(s.to_string())
+    }
+}
+
+impl std::fmt::Display for Trap {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Trap::Fatal(m) => f.write_str(m),
+            Trap::Throw(_) => f.write_str("uncaught exception"),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct Object {
     /// Which DEX `class_idx` is an index into. A type index means nothing
@@ -389,6 +422,32 @@ pub struct Runtime {
     /// Process-start timestamp. `uptimeMillis` is monotonic from here, so
     /// time-based handlers observe real elapsed time instead of a constant.
     start: std::time::Instant,
+    /// The interpreted call stack, innermost last, as `(dex, method_idx)`.
+    ///
+    /// Rust holds the frames on its own stack, but `Thread.getStackTrace` and
+    /// every Kotlin null-check message need to *read* them. Kotlin's
+    /// `checkNotNullParameter` walks the array looking for the first frame
+    /// outside itself: with no stack trace it spins forever, because indexing
+    /// past a null array keeps yielding zero and the index keeps growing.
+    frames: Vec<(usize, MethodIdx)>,
+    /// Interned `java.lang.Class` objects for `const-class`, keyed by
+    /// `(dex, type)`. Class identity is compared by reference, so two
+    /// const-class sites naming the same class must hand back one object.
+    class_objects: HashMap<(usize, TypeIdx), u32>,
+    /// Open byte streams, keyed by the heap ref of the stream object that
+    /// owns them. The heap stays plain values; the cursor lives here.
+    streams: HashMap<u32, Stream>,
+    /// Files under the APK's `assets/`, keyed by the name AssetManager uses
+    /// (`wynk.js`, not `assets/wynk.js`).
+    assets: HashMap<String, Vec<u8>>,
+    /// The app's private storage, as `Context.getFilesDir` reports it.
+    data_dir: std::path::PathBuf,
+}
+
+/// One open byte stream: the bytes and how far they have been read.
+struct Stream {
+    data: Vec<u8>,
+    pos: usize,
 }
 
 impl Runtime {
@@ -416,7 +475,23 @@ impl Runtime {
             services: HashMap::new(),
             empty: 0,
             start: std::time::Instant::now(),
+            frames: Vec::new(),
+            class_objects: HashMap::new(),
+            streams: HashMap::new(),
+            assets: HashMap::new(),
+            data_dir: std::env::temp_dir().join("apknative-data"),
         }
+    }
+
+    /// The APK's `assets/` tree, keyed by name inside it.
+    pub fn set_assets(&mut self, assets: HashMap<String, Vec<u8>>) {
+        self.assets = assets;
+    }
+
+    /// Where `Context.getFilesDir` points. Real apps persist here between
+    /// launches, so a stable directory is the faithful model.
+    pub fn set_data_dir(&mut self, dir: std::path::PathBuf) {
+        self.data_dir = dir;
     }
 
     /// Allocate the process-wide sentinels that have to be single objects.
@@ -1051,11 +1126,34 @@ impl Runtime {
         let Some((d, enc, m)) = self.lookup(dex_id, class_idx, "<clinit>", None) else {
             return;
         };
+        // `<clinit>` is never inherited. `lookup` walks superclasses, so
+        // initializing a subclass would otherwise run the superclass's
+        // initializer again -- rebuilding its statics from scratch and
+        // wiping whatever the app had accumulated in them.
+        let declaring = self.dexes[d].methods[m as usize].class as TypeIdx;
+        if self.dexes[d].class_name(declaring) != self.dexes[dex_id].class_name(class_idx) {
+            return;
+        }
         if enc.code_off == 0 {
             return;
         }
         self.classes_initializing.insert(key);
-        let _ = self.exec_resolved(d, enc, m, Vec::new(), depth + 1);
+        if let Err(t) = self.exec_resolved(d, enc, m, Vec::new(), depth + 1) {
+            // A failed <clinit> is swallowed on purpose -- the class is
+            // half-built either way and the app must keep running -- but
+            // silence turns "a static set is mysteriously empty" into a
+            // mystery. Say so when tracing.
+            if tracing() {
+                let what = match &t {
+                    Trap::Fatal(m) => m.clone(),
+                    Trap::Throw(v) => format!("uncaught {}", self.exception_text(v)),
+                };
+                eprintln!(
+                    "<clinit> failed for {}: {what}",
+                    self.dexes[dex_id].class_name(class_idx)
+                );
+            }
+        }
         self.classes_initializing.remove(&key);
     }
 
@@ -1076,6 +1174,37 @@ impl Runtime {
         if let Some(f) = self.find_field("Ljava/lang/System;", "err") {
             let k = self.field_key(f);
             self.statics.insert(k, out);
+        }
+
+        // android.os.Build describes the device. Apps branch on it and some
+        // null-check it immediately, so answer as a real device would.
+        for (name, value) in [
+            ("MANUFACTURER", "Google"),
+            ("BRAND", "google"),
+            ("MODEL", "Pixel 7"),
+            ("DEVICE", "panther"),
+            ("PRODUCT", "panther"),
+            ("HARDWARE", "panther"),
+            (
+                "FINGERPRINT",
+                "google/panther/panther:14/UQ1A.240205.004/11269751:user/release-keys",
+            ),
+        ] {
+            if let Some(f) = self.find_field("Landroid/os/Build;", name) {
+                let s = self.new_string(value);
+                let k = self.field_key(f);
+                self.statics.insert(k, Value::Ref(s));
+            }
+        }
+        // Build.VERSION.SDK_INT -- apps branch on the API level everywhere.
+        if let Some(f) = self.find_field("Landroid/os/Build$VERSION;", "SDK_INT") {
+            let k = self.field_key(f);
+            self.statics.insert(k, Value::Int(34));
+        }
+        if let Some(f) = self.find_field("Landroid/os/Build$VERSION;", "RELEASE") {
+            let s = self.new_string("14");
+            let k = self.field_key(f);
+            self.statics.insert(k, Value::Ref(s));
         }
     }
 
@@ -1121,9 +1250,21 @@ impl Runtime {
 
         println!("apknative: running {}", self.d().class_name(class_idx));
         println!("--- program output ---");
-        self.exec(self.cur, method_idx, vec![Value::Ref(argv)], 0)?;
+        match self.exec(self.cur, method_idx, vec![Value::Ref(argv)], 0) {
+            Ok(_) => {}
+            Err(t) => return Err(self.trap_text(t)),
+        }
         println!("--- end ---");
         Ok(())
+    }
+
+    /// Flatten a trap for the CLI boundary: an uncaught exception becomes the
+    /// same one-line report Android would put in logcat.
+    fn trap_text(&self, t: Trap) -> String {
+        match t {
+            Trap::Fatal(m) => m,
+            Trap::Throw(v) => format!("uncaught {}", self.exception_text(&v)),
+        }
     }
 
     /// Start an app the way Android does: instantiate the Activity class and call
@@ -1157,7 +1298,9 @@ pub fn run_activity(&mut self, class_name: &str) -> Result<(), String> {
             // Slot 0 is `this`; remaining arguments are all null for now.
             let mut args: Vec<Value> = vec![Value::Void; ins];
             args[0] = Value::Ref(obj);
-            self.exec(d, m, args, 0)?;
+            if let Err(t) = self.exec(d, m, args, 0) {
+                return Err(self.trap_text(t));
+            }
         }
     }
 
@@ -1174,7 +1317,9 @@ pub fn run_activity(&mut self, class_name: &str) -> Result<(), String> {
                 .unwrap_or(1);
             let mut args: Vec<Value> = vec![Value::Void; params];
             args[0] = Value::Ref(obj);
-            self.exec(d, m, args, 0)?;
+            if let Err(t) = self.exec(d, m, args, 0) {
+                return Err(self.trap_text(t));
+            }
         }
         _ => {}
         }
@@ -1205,7 +1350,10 @@ pub fn run_activity(&mut self, class_name: &str) -> Result<(), String> {
             .map(|p| p.params.len())
             .unwrap_or(0);
         let args: Vec<Value> = (0..argc).map(|_| Value::Ref(0)).collect();
-        self.exec(self.cur, method_idx, args, 0)?;
+        match self.exec(self.cur, method_idx, args, 0) {
+            Ok(_) => {}
+            Err(t) => return Err(self.trap_text(t)),
+        }
         println!("--- end ---");
         Ok(())
     }
@@ -1339,7 +1487,7 @@ pub fn has_class(&self, name: &str) -> bool {
         method_idx: MethodIdx,
         args: Vec<Value>,
         depth: usize,
-    ) -> Result<Value, String> {
+    ) -> Result<Value, Trap> {
         if depth > MAX_DEPTH {
             return Err("call stack depth exceeded".into());
         }
@@ -1386,7 +1534,7 @@ pub fn has_class(&self, name: &str) -> bool {
         method_idx: MethodIdx,
         args: Vec<Value>,
         depth: usize,
-    ) -> Result<Value, String> {
+    ) -> Result<Value, Trap> {
         let saved = self.cur;
         self.cur = dex_id;
 
@@ -1479,14 +1627,31 @@ pub fn has_class(&self, name: &str) -> bool {
         r
     }
 
-    /// Interpret one method's bytecode.
+    /// Interpret one method's bytecode, recording the frame around it so
+    /// stack traces and null-check diagnostics can name the method.
     fn exec_body(
         &mut self,
         enc: EncodedMethod,
         method_idx: MethodIdx,
         args: Vec<Value>,
         depth: usize,
-    ) -> Result<Value, String> {
+    ) -> Result<Value, Trap> {
+        if enc.code_off == 0 {
+            return self.builtin(method_idx, args);
+        }
+        self.frames.push((self.cur, method_idx));
+        let r = self.exec_body_inner(enc, method_idx, args, depth);
+        self.frames.pop();
+        r
+    }
+
+    fn exec_body_inner(
+        &mut self,
+        enc: EncodedMethod,
+        method_idx: MethodIdx,
+        args: Vec<Value>,
+        depth: usize,
+    ) -> Result<Value, Trap> {
         if enc.code_off == 0 {
             return self.builtin(method_idx, args);
         }
@@ -1515,7 +1680,7 @@ pub fn has_class(&self, name: &str) -> bool {
             .unwrap_or_default();
         let supplied = param_types.len() + usize::from(!is_static);
         if args.len() < supplied {
-            return Err(format!(
+            return Err(Trap::Fatal(format!(
                 "{}: resolved to {}.{}({}) needing {} args, call supplied {}",
                 mname,
                 self.d().class_name(class_idx),
@@ -1523,7 +1688,7 @@ pub fn has_class(&self, name: &str) -> bool {
                 param_types.join(", "),
                 supplied,
                 args.len()
-            ));
+            )));
         }
 
         let mut arg_i = 0usize;
@@ -1551,10 +1716,10 @@ pub fn has_class(&self, name: &str) -> bool {
             arg_i += 1;
         }
         if arg_i > args.len() {
-            return Err(format!(
+            return Err(Trap::Fatal(format!(
                 "{mname}: needs {arg_i} argument(s), call supplied {}",
                 args.len()
-            ));
+            )));
         }
 
         let insns = &code.insns;
@@ -1562,6 +1727,8 @@ pub fn has_class(&self, name: &str) -> bool {
         // Holds the most recent call's result so `move-result` can pick it up,
         // which matters when d8 picks a different register for the pair.
         let mut pending: Value = Value::Void;
+        // The exception waiting at a handler, read by `move-exception`.
+        let mut pending_exception: Option<Value> = None;
 
         // Convenience accessors. `unit` is the current 16-bit code unit.
         macro_rules! reg {
@@ -1578,14 +1745,33 @@ pub fn has_class(&self, name: &str) -> bool {
                 }
             };
         }
+        // An invoke can throw. Before letting the exception leave this frame,
+        // check the try table at the call site: a matching handler resumes
+        // execution there with the exception parked for `move-exception`.
+        macro_rules! invoke {
+            ($call:expr) => {
+                match $call {
+                    Ok(v) => pending = v,
+                    Err(Trap::Throw(e)) => match self.find_handler(&code, pc, &e) {
+                        Some(addr) => {
+                            pending_exception = Some(e);
+                            pc = addr;
+                            continue;
+                        }
+                        None => return Err(Trap::Throw(e)),
+                    },
+                    Err(f) => return Err(f),
+                }
+            };
+        }
 
         while pc < insns.len() {
             if STEPS.fetch_add(1, Ordering::Relaxed) >= max_steps() {
-                return Err(format!(
+                return Err(Trap::Fatal(format!(
                     "step budget exhausted ({}); the app is waiting on a frame \
                      clock that does not exist",
                     max_steps()
-                ));
+                )));
             }
             let unit = insns[pc];
             let op = (unit & 0xff) as u8;
@@ -1623,7 +1809,8 @@ pub fn has_class(&self, name: &str) -> bool {
                     setreg!(insns[pc + 1] as usize, reg!(insns[pc + 2] as usize));
                 }
                 0x0a | 0x0b => setreg!(aa, pending.clone()), // move-result[-wide]
-                0x0c | 0x0d => setreg!(aa, pending.clone()), // move-result-object/exception
+                0x0c => setreg!(aa, pending.clone()), // move-result-object
+                0x0d => setreg!(aa, pending_exception.take().unwrap_or(Value::Void)), // move-exception
 
                 // ---- returns ----
                 0x0e => return Ok(Value::Void), // return-void
@@ -1677,8 +1864,27 @@ pub fn has_class(&self, name: &str) -> bool {
                     setreg!(aa, Value::Ref(r));
                 }
                 0x1c => {
+                    // const-class. The value is a java.lang.Class object, not
+                    // the type index: Kotlin's null-check intrinsic reads
+                    // `U/c.class.getName()` and compares it against stack
+                    // frames, and a bare Int answers that with "" -- which
+                    // matches nothing and walks the array forever. Interned
+                    // per (dex, type) so two const-class sites of the same
+                    // class compare equal, as on the JVM.
                     let t = insns[pc + 1] as TypeIdx;
-                    setreg!(aa, Value::Int(t as i32));
+                    let key = (self.cur, t);
+                    let r = match self.class_objects.get(&key) {
+                        Some(&r) => r,
+                        None => {
+                            let ci = self.type_index_for("Ljava/lang/Class;");
+                            let class_type = if ci != NO_INDEX { ci } else { t };
+                            let r = self.alloc(class_type);
+                            self.heap[r as usize].represents = Some(t);
+                            self.class_objects.insert(key, r);
+                            r
+                        }
+                    };
+                    setreg!(aa, Value::Ref(r));
                 }
 
                 // ---- object/array ----
@@ -1765,14 +1971,14 @@ pub fn has_class(&self, name: &str) -> bool {
                     // throw
                     let a = ((unit >> 8) & 0x0f) as usize;
                     let v = reg!(a);
-                    let sig = self.sig_in(&self.d().methods[enc.method_idx as usize]);
-                    let size = self.d().code_item(enc.code_off).map(|c| c.insns.len()).unwrap_or(0);
-                    return Err(format!(
-                        "uncaught {} at pc={pc} in {sig} [method#{}, {} units, depth {depth}]",
-                        self.exception_text(&v),
-                        enc.method_idx,
-                        size
-                    ));
+                    match self.find_handler(&code, pc, &v) {
+                        Some(addr) => {
+                            pending_exception = Some(v);
+                            pc = addr;
+                            continue;
+                        }
+                        None => return Err(Trap::Throw(v)),
+                    }
                 }
 
                 // ---- arrays ----
@@ -1857,14 +2063,12 @@ pub fn has_class(&self, name: &str) -> bool {
                     // the following `move-result` does, and the verifier always
                     // pairs them. So park the result in `pending` and let
                     // move-result place it, rather than guessing a register.
-                    let r = self.dispatch(self.cur, op, mid, args, depth)?;
-                    pending = r;
+                    invoke!(self.dispatch(self.cur, op, mid, args, depth));
                 }
                 0x74..=0x78 => {
                     let (mid, start, count) = self.decode_3rc(insns, pc);
                     let args: Vec<Value> = (start..start + count).map(|i| reg!(i)).collect();
-                    let r = self.dispatch(self.cur, op, mid, args, depth)?;
-                    pending = r;
+                    invoke!(self.dispatch(self.cur, op, mid, args, depth));
                 }
 
                 // ---- control flow ----
@@ -2062,11 +2266,11 @@ pub fn has_class(&self, name: &str) -> bool {
                 }
 
                 other => {
-                    return Err(format!(
+                    return Err(Trap::Fatal(format!(
                         "unimplemented opcode 0x{other:02x} at pc={pc} in {}.{}",
                         self.d().class_name(class_idx),
                         mname
-                    ));
+                    )));
                 }
             }
             pc = next;
@@ -2441,6 +2645,11 @@ fn arith(&self, op: u8, x: Value, y: Value, is_long: bool) -> Value {
                 }
                 Value::Ref(l)
             }
+            // androidx.webkit's feature detection walks WebView internals we
+            // have no engine for, and throws "Unknown feature" when it finds
+            // none. Reporting every feature unsupported sends the app down
+            // its plain loadUrl path, which is the one that needs no engine.
+            ("androidx/webkit/WebViewFeature", "isFeatureSupported") => Value::Int(0),
             // android.content.Context. These have no real answer without a
             // system server, but stable non-null placeholders keep callers off
             // their own null paths.
@@ -2942,7 +3151,7 @@ fn arith(&self, op: u8, x: Value, y: Value, is_long: bool) -> Value {
         mid: MethodIdx,
         args: Vec<Value>,
         depth: usize,
-    ) -> Result<Value, String> {
+    ) -> Result<Value, Trap> {
         let saved = self.cur;
         self.cur = dex_id;
 
@@ -2994,15 +3203,136 @@ fn arith(&self, op: u8, x: Value, y: Value, is_long: bool) -> Value {
 
     /// Lazily attach an `elems` payload to an object we allocated as null
     /// (framework constructors we don't model often return uninitialised).
+    ///
+    /// The payload must land on the app's own object: a fresh holder looks
+    /// fine for one call, but the next call on the same receiver would create
+    /// yet another empty one, so a set built through `add` reads back empty
+    /// forever.
     fn ensure_holder(&mut self, r: u32, class: &str) -> u32 {
-        let existing = self.obj(r).map(|o| o.elems.is_some()).unwrap_or(false);
-        if existing {
-            return r;
+        if r != 0 {
+            if let Some(o) = self.heap.get_mut(r as usize) {
+                if o.elems.is_none() {
+                    o.elems = Some(Vec::new());
+                }
+                return r;
+            }
         }
         let t = self.type_index_for(&Self::descriptor(&class.replace('/', ".")));
         let idx = self.alloc(t);
         self.heap[idx as usize].elems = Some(Vec::new());
         idx
+    }
+
+    /// Build `Thread.getStackTrace()` from the interpreted call stack.
+    ///
+    /// The shim itself has no frame (framework methods are answered from
+    /// `builtin` without entering `exec_body`), so the innermost entry is the
+    /// method that called it -- which is exactly what the JVM's array starts
+    /// with after the `getStackTrace` frame. Kotlin's null-check intrinsic
+    /// scans for the first frame outside itself, so order and class names
+    /// have to agree: both sides use the DEX's slashed form.
+    fn stack_trace(&mut self) -> Value {
+        let t = self.type_index_for("Ljava/lang/StackTraceElement;");
+        let frames: Vec<(usize, MethodIdx)> = self.frames.iter().rev().cloned().collect();
+        let mut elems = Vec::with_capacity(frames.len());
+        for (dex, mid) in frames {
+            let m = &self.dexes[dex].methods[mid as usize];
+            // Dotted, like the JVM's StackTraceElement: Kotlin compares this
+            // against Class.getName(), which is dotted too.
+            let class_name = self.dexes[dex]
+                .class_name(m.class as TypeIdx)
+                .replace('/', ".");
+            let method_name = self.dexes[dex].string(m.name).to_string();
+            let cn = self.new_string(&class_name);
+            let mn = self.new_string(&method_name);
+            let r = self.alloc(t);
+            let o = &mut self.heap[r as usize];
+            o.fields.insert(
+                "java.lang.StackTraceElement:className".into(),
+                Value::Ref(cn),
+            );
+            o.fields.insert(
+                "java.lang.StackTraceElement:methodName".into(),
+                Value::Ref(mn),
+            );
+            elems.push(Value::Ref(r));
+        }
+        let a = self.new_array(t, elems.len());
+        self.heap[a as usize].elems = Some(elems);
+        Value::Ref(a)
+    }
+
+    /// The handler address for an exception thrown at `pc`, or `None` to
+    /// propagate it out of this frame.
+    ///
+    /// Type indices are DEX-local, so a catch clause's type is compared by
+    /// name against the exception's own class chain rather than by index.
+    fn find_handler(&self, code: &CodeItem, pc: usize, e: &Value) -> Option<usize> {
+        for t in &code.tries {
+            let start = t.start_addr as usize;
+            if pc < start || pc >= start + t.insn_count as usize {
+                continue;
+            }
+            for h in code.catch_clauses(t.handler_off).unwrap_or(&[]) {
+                match h.type_idx {
+                    None => return Some(h.addr as usize),
+                    Some(ti) => {
+                        if self.is_instance_named(e.as_ref(), self.d().type_name(ti)) {
+                            return Some(h.addr as usize);
+                        }
+                    }
+                }
+            }
+            return None;
+        }
+        None
+    }
+
+    /// A `java.io.File` for `path`: a holder carrying the path string.
+    fn new_file(&mut self, path: &str) -> u32 {
+        let r = self.new_holder("Ljava/io/File;");
+        let s = self.new_string(path);
+        self.heap[r as usize]
+            .fields
+            .insert("java.io.File:path".into(), Value::Ref(s));
+        r
+    }
+
+    fn file_path(&self, r: u32) -> Option<String> {
+        self.heap
+            .get(r as usize)
+            .and_then(|o| o.fields.get("java.io.File:path"))
+            .and_then(|v| self.string_text(v))
+            .map(str::to_string)
+    }
+
+    /// A Java exception ready to throw: the object carries its message, so a
+    /// catch handler or the final report can both read it.
+    fn throw_java(&mut self, desc: &str, msg: &str) -> Trap {
+        let r = self.new_holder(desc);
+        let m = self.new_string(msg);
+        self.heap[r as usize]
+            .fields
+            .insert("detailMessage".into(), Value::Ref(m));
+        Trap::Throw(Value::Ref(r))
+    }
+
+    /// Is heap ref `r` an instance of the class named `desc`? Walks the
+    /// object's own DEX, because its class index means nothing in another.
+    fn is_instance_named(&self, r: u32, desc: &str) -> bool {
+        let Some(o) = self.obj(r) else { return false };
+        let dex = &self.dexes[o.dex];
+        let mut cur = o.class_idx;
+        while cur != NO_INDEX {
+            if dex.type_name(cur) == desc {
+                return true;
+            }
+            match dex.class_def(cur) {
+                Some(cd) => cur = cd.superclass_idx,
+                None => break,
+            }
+        }
+        false
     }
 
     /// Invoke a `Function0`'s own `invoke()`. The lambda body is real app
@@ -3022,9 +3352,15 @@ fn arith(&self, op: u8, x: Value, y: Value, is_long: bool) -> Value {
     }
 
     fn ensure_cell(&mut self, r: u32, class: &str) -> u32 {
-        let existing = self.obj(r).map(|o| o.value.is_some()).unwrap_or(false);
-        if existing {
-            return r;
+        // Same rule as ensure_holder: the cell belongs to the receiver, or
+        // every read would look at a different object than the last write.
+        if r != 0 {
+            if let Some(o) = self.heap.get_mut(r as usize) {
+                if o.value.is_none() {
+                    o.value = Some(Value::Int(0));
+                }
+                return r;
+            }
         }
         self.new_cell(&Self::descriptor(&class.replace('/', ".")), Value::Int(0))
     }
@@ -3065,7 +3401,18 @@ fn obj(&self, r: u32) -> Option<&Object> {
     /// diagnostic — it tells us which framework call the app was attempting.
     fn exception_text(&self, v: &Value) -> String {
         match self.obj(v.as_ref()) {
-            Some(o) => self.d().class_name(o.class_idx).to_string(),
+            Some(o) => {
+                // Name the class in the exception's own DEX: the throw may
+                // happen while another file is current.
+                let mut s = self.dexes[o.dex].class_name(o.class_idx).to_string();
+                if let Some(Value::Ref(m)) = o.fields.get("detailMessage") {
+                    if let Some(msg) = self.heap.get(*m as usize).and_then(|o| o.string.as_deref()) {
+                        s.push_str(": ");
+                        s.push_str(msg);
+                    }
+                }
+                s
+            }
             None => self.describe(v),
         }
     }
@@ -3099,7 +3446,7 @@ fn obj(&self, r: u32) -> Option<&Object> {
 
     // ---- built-in shims --------------------------------------------------
 
-    fn builtin(&mut self, mid: MethodIdx, args: Vec<Value>) -> Result<Value, String> {
+    fn builtin(&mut self, mid: MethodIdx, args: Vec<Value>) -> Result<Value, Trap> {
         let m = &self.d().methods[mid as usize];
         let class = self.d().class_name(m.class as TypeIdx);
         let name = self.d().string(m.name).to_string();
@@ -3113,7 +3460,489 @@ fn obj(&self, r: u32) -> Option<&Object> {
         // DEX's slashed form. Carry both: `class` raw, `cdot` dotted.
         let cdot = class.replace('/', ".");
 
-        if name == "<init>" || name == "<clinit>" {
+        // new String(source): the copy is the whole point -- two instances
+        // with the same content are equal but not identical.
+        if class == "java/lang/String" && name == "<init>" {
+            if let Some(recv) = args.first().map(|v| v.as_ref()) {
+                let copy = args.get(1).and_then(|v| self.string_text(v)).map(str::to_string);
+                if let Some(o) = self.heap.get_mut(recv as usize) {
+                    o.string = Some(copy.unwrap_or_default());
+                }
+            }
+            return Ok(Value::Void);
+        }
+        // ---- java.io, modelled on the real filesystem -------------------
+        //
+        // File objects carry their path; streams live in `self.streams`
+        // keyed by the object's ref. A read loop is `while (n >= 0)`, so the
+        // one thing that must never lie is EOF: `read` returns -1 exactly
+        // when the bytes run out.
+        if cdot == "java.io.File" {
+            let recv = args.first().map(|v| v.as_ref()).unwrap_or(0);
+            match name.as_str() {
+                "<init>" => {
+                    let path = match args.get(1) {
+                        Some(v) if self.file_path(v.as_ref()).is_some() => {
+                            let parent = self.file_path(v.as_ref()).unwrap_or_default();
+                            let child = args
+                                .get(2)
+                                .and_then(|v| self.string_text(v))
+                                .unwrap_or("");
+                            format!("{parent}/{child}")
+                        }
+                        Some(v) => {
+                            let base = self.string_text(v).unwrap_or("").to_string();
+                            match args.get(2).and_then(|v| self.string_text(v)) {
+                                Some(child) => format!("{base}/{child}"),
+                                None => base,
+                            }
+                        }
+                        None => String::new(),
+                    };
+                    let s = self.new_string(&path);
+                    if let Some(o) = self.heap.get_mut(recv as usize) {
+                        o.fields.insert("java.io.File:path".into(), Value::Ref(s));
+                    }
+                    return Ok(Value::Void);
+                }
+                "mkdirs" | "mkdir" => {
+                    let ok = self
+                        .file_path(recv)
+                        .map(|p| std::fs::create_dir_all(p).is_ok())
+                        .unwrap_or(false);
+                    return Ok(Value::Int(i32::from(ok)));
+                }
+                "exists" => {
+                    let e = self.file_path(recv).map(|p| std::path::Path::new(&p).exists());
+                    return Ok(Value::Int(i32::from(e.unwrap_or(false))));
+                }
+                "isDirectory" => {
+                    let d = self.file_path(recv).map(|p| std::path::Path::new(&p).is_dir());
+                    return Ok(Value::Int(i32::from(d.unwrap_or(false))));
+                }
+                "isFile" => {
+                    let f = self.file_path(recv).map(|p| std::path::Path::new(&p).is_file());
+                    return Ok(Value::Int(i32::from(f.unwrap_or(false))));
+                }
+                "length" => {
+                    let n = self
+                        .file_path(recv)
+                        .and_then(|p| std::fs::metadata(p).ok())
+                        .map(|m| m.len() as i64)
+                        .unwrap_or(0);
+                    return Ok(Value::Long(n));
+                }
+                "delete" => {
+                    let ok = self
+                        .file_path(recv)
+                        .map(|p| {
+                            std::fs::remove_file(&p).is_ok() || std::fs::remove_dir(&p).is_ok()
+                        })
+                        .unwrap_or(false);
+                    return Ok(Value::Int(i32::from(ok)));
+                }
+                "getName" => {
+                    let n = self
+                        .file_path(recv)
+                        .and_then(|p| p.rsplit('/').next().map(str::to_string))
+                        .unwrap_or_default();
+                    let s = self.new_string(&n);
+                    return Ok(Value::Ref(s));
+                }
+                "getPath" | "getAbsolutePath" | "getCanonicalPath" | "toString" => {
+                    let p = self.file_path(recv).unwrap_or_default();
+                    let s = self.new_string(&p);
+                    return Ok(Value::Ref(s));
+                }
+                "getParentFile" => {
+                    let parent = self
+                        .file_path(recv)
+                        .and_then(|p| p.rsplit_once('/').map(|(d, _)| d.to_string()))
+                        .unwrap_or_default();
+                    let f = self.new_file(&parent);
+                    return Ok(Value::Ref(f));
+                }
+                "listFiles" | "list" => {
+                    let names: Vec<String> = self
+                        .file_path(recv)
+                        .and_then(|p| std::fs::read_dir(p).ok())
+                        .map(|rd| {
+                            rd.filter_map(|e| e.ok())
+                                .map(|e| e.file_name().to_string_lossy().into_owned())
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let t = self.type_index_for("Ljava/io/File;");
+                    let a = self.new_array(t, names.len());
+                    let mut elems = Vec::with_capacity(names.len());
+                    for n in names {
+                        if name == "list" {
+                            elems.push(Value::Ref(self.new_string(&n)));
+                        } else {
+                            let base = self.file_path(recv).unwrap_or_default();
+                            let f = self.new_file(&format!("{base}/{n}"));
+                            elems.push(Value::Ref(f));
+                        }
+                    }
+                    self.heap[a as usize].elems = Some(elems);
+                    return Ok(Value::Ref(a));
+                }
+                _ => {}
+            }
+        }
+        if cdot == "java.io.FileInputStream" && name == "<init>" {
+            let recv = args.first().map(|v| v.as_ref()).unwrap_or(0);
+            let path = args.get(1).and_then(|v| self.file_path(v.as_ref()));
+            let data = path.as_ref().and_then(|p| std::fs::read(p).ok());
+            return match data {
+                Some(d) => {
+                    self.streams.insert(recv, Stream { data: d, pos: 0 });
+                    Ok(Value::Void)
+                }
+                // Java throws here, and apps catch it: pretending the file is
+                // empty would send them down the "parse nothing" path instead.
+                None => Err(self.throw_java(
+                    "Ljava/io/FileNotFoundException;",
+                    &format!("{} (No such file or directory)", path.unwrap_or_default()),
+                )),
+            };
+        }
+        if matches!(
+            cdot.as_str(),
+            "java.io.InputStreamReader"
+                | "java.io.BufferedReader"
+                | "java.io.FileReader"
+                | "java.io.StringReader"
+                | "java.io.LineNumberReader"
+        ) && name == "<init>"
+        {
+            let recv = args.first().map(|v| v.as_ref()).unwrap_or(0);
+            let src = args.get(1).map(|v| v.as_ref()).unwrap_or(0);
+            if let Some(o) = self.heap.get_mut(recv as usize) {
+                o.fields.insert("java.io.Reader:in".into(), Value::Ref(src));
+            }
+            return Ok(Value::Void);
+        }
+        if cdot == "java.io.Reader" && name == "read" {
+            let recv = args.first().map(|v| v.as_ref()).unwrap_or(0);
+            let arr = args.get(1).map(|v| v.as_ref()).unwrap_or(0);
+            // Follow the wrapper chain (BufferedReader -> InputStreamReader ->
+            // the stream) to the object that actually holds bytes.
+            let mut cur = recv;
+            let mut stream = None;
+            for _ in 0..8 {
+                if self.streams.contains_key(&cur) {
+                    stream = Some(cur);
+                    break;
+                }
+                cur = self
+                    .heap
+                    .get(cur as usize)
+                    .and_then(|o| o.fields.get("java.io.Reader:in"))
+                    .map(|v| v.as_ref())
+                    .unwrap_or(0);
+                if cur == 0 {
+                    break;
+                }
+            }
+            let Some(sr) = stream else { return Ok(Value::Int(-1)) };
+            let cap = self
+                .heap
+                .get(arr as usize)
+                .and_then(|o| o.elems.as_ref())
+                .map(|e| e.len())
+                .unwrap_or(0);
+            let st = self.streams.get_mut(&sr).unwrap();
+            if st.pos >= st.data.len() || cap == 0 {
+                return Ok(Value::Int(-1));
+            }
+            // Decode one whole UTF-8 char at a time so a multi-byte
+            // character split across reads is never mangled.
+            let mut chars: Vec<char> = Vec::new();
+            while chars.len() < cap && st.pos < st.data.len() {
+                let rest = &st.data[st.pos..];
+                let n = match rest[0] {
+                    b if b < 0x80 => 1,
+                    b if b >> 5 == 0b110 => 2,
+                    b if b >> 4 == 0b1110 => 3,
+                    b if b >> 3 == 0b11110 => 4,
+                    _ => 1,
+                };
+                let n = n.min(rest.len());
+                let Ok(s) = std::str::from_utf8(&rest[..n]) else { break };
+                if let Some(c) = s.chars().next() {
+                    chars.push(c);
+                }
+                st.pos += n;
+            }
+            if let Some(o) = self.heap.get_mut(arr as usize) {
+                if let Some(elems) = o.elems.as_mut() {
+                    for (i, c) in chars.iter().enumerate() {
+                        if i < elems.len() {
+                            elems[i] = Value::Int(*c as i32);
+                        }
+                    }
+                }
+            }
+            return Ok(Value::Int(chars.len() as i32));
+        }
+        if cdot == "java.io.Writer" && name == "write" {
+            // The call site is often typed as the Writer interface even
+            // though the object is a StringWriter: reuse its buffer model.
+            let recv = args.first().map(|v| v.as_ref()).unwrap_or(0);
+            if let Some(buf) = self
+                .heap
+                .get(recv as usize)
+                .and_then(|o| o.fields.get("java.io.StringWriter:buf"))
+                .cloned()
+            {
+                let mut text = String::new();
+                match args.get(1) {
+                    Some(Value::Ref(a)) => {
+                        let off = args.get(2).map(|v| v.as_int()).unwrap_or(0).max(0) as usize;
+                        let len = args.get(3).map(|v| v.as_int()).unwrap_or(0).max(0) as usize;
+                        if let Some(elems) =
+                            self.heap.get(*a as usize).and_then(|o| o.elems.as_ref())
+                        {
+                            for i in off..(off + len).min(elems.len()) {
+                                if let Some(c) = char::from_u32(elems[i].as_int() as u32) {
+                                    text.push(c);
+                                }
+                            }
+                        }
+                    }
+                    Some(v) => text = self.string_text(v).unwrap_or("").to_string(),
+                    None => {}
+                }
+                let cur = self.string_text(&buf).unwrap_or("").to_string();
+                let full = format!("{cur}{text}");
+                let ns = self.new_string(&full);
+                if let Some(o) = self.heap.get_mut(recv as usize) {
+                    o.fields.insert("java.io.StringWriter:buf".into(), Value::Ref(ns));
+                }
+                return Ok(Value::Void);
+            }
+            return Ok(Value::Void);
+        }
+        if cdot == "java.io.Closeable" && name == "close" {
+            return Ok(Value::Void);
+        }
+        if cdot == "java.lang.Thread" && (name == "start" || name == "setDaemon") {
+            // One thread, and it is this one: starting another has nowhere
+            // to run, so the runnable simply does not execute.
+            return Ok(Value::Void);
+        }
+        if cdot == "java.lang.Throwable" && name == "getStackTrace" {
+            let t = self.type_index_for("Ljava/lang/StackTraceElement;");
+            let a = self.new_array(t, 0);
+            return Ok(Value::Ref(a));
+        }
+        if cdot == "java.lang.Throwable" && name == "setStackTrace" {
+            return Ok(Value::Void);
+        }
+        if cdot == "java.util.regex.Pattern" && name == "compile" {
+            let p = args
+                .first()
+                .and_then(|v| self.string_text(v))
+                .unwrap_or("")
+                .to_string();
+            let idx = self.new_holder("Ljava/util/regex/Pattern;");
+            self.heap[idx as usize].string = Some(p);
+            return Ok(Value::Ref(idx));
+        }
+        if cdot == "java.util.Arrays" && name == "copyOfRange" {
+            let src = args.first().map(|v| v.as_ref()).unwrap_or(0);
+            let from = args.get(1).map(|v| v.as_int()).unwrap_or(0).max(0) as usize;
+            let to = args.get(2).map(|v| v.as_int()).unwrap_or(0).max(0) as usize;
+            let elems = self
+                .obj(src)
+                .and_then(|o| o.elems.clone())
+                .unwrap_or_default();
+            let slice: Vec<Value> = elems
+                .get(from.min(elems.len())..to.min(elems.len()))
+                .map(|s| s.to_vec())
+                .unwrap_or_default();
+            let t = self
+                .obj(src)
+                .map(|o| o.class_idx)
+                .unwrap_or_else(|| self.type_index_for("Ljava/lang/Object;"));
+            let a = self.new_array(t, slice.len());
+            self.heap[a as usize].elems = Some(slice);
+            return Ok(Value::Ref(a));
+        }
+        if cdot == "java.io.StringWriter" {
+            let recv = args.first().map(|v| v.as_ref()).unwrap_or(0);
+            match name.as_str() {
+                "<init>" => {
+                    let s = self.new_string("");
+                    if let Some(o) = self.heap.get_mut(recv as usize) {
+                        o.fields.insert("java.io.StringWriter:buf".into(), Value::Ref(s));
+                    }
+                    return Ok(Value::Void);
+                }
+                "write" => {
+                    // write([CII) or write(String)
+                    let mut text = String::new();
+                    match args.get(1) {
+                        Some(Value::Ref(a)) => {
+                            let off = args.get(2).map(|v| v.as_int()).unwrap_or(0).max(0) as usize;
+                            let len = args.get(3).map(|v| v.as_int()).unwrap_or(0).max(0) as usize;
+                            if let Some(elems) =
+                                self.heap.get(*a as usize).and_then(|o| o.elems.as_ref())
+                            {
+                                for i in off..(off + len).min(elems.len()) {
+                                    if let Some(c) = char::from_u32(elems[i].as_int() as u32) {
+                                        text.push(c);
+                                    }
+                                }
+                            }
+                        }
+                        Some(v) => {
+                            text = self.string_text(v).unwrap_or("").to_string();
+                        }
+                        None => {}
+                    }
+                    let cur = self
+                        .heap
+                        .get(recv as usize)
+                        .and_then(|o| o.fields.get("java.io.StringWriter:buf"))
+                        .and_then(|v| self.string_text(v))
+                        .unwrap_or("")
+                        .to_string();
+                    let full = format!("{cur}{text}");
+                    let ns = self.new_string(&full);
+                    if let Some(o) = self.heap.get_mut(recv as usize) {
+                        o.fields.insert("java.io.StringWriter:buf".into(), Value::Ref(ns));
+                    }
+                    return Ok(Value::Void);
+                }
+                "toString" => {
+                    let buf = self
+                        .heap
+                        .get(recv as usize)
+                        .and_then(|o| o.fields.get("java.io.StringWriter:buf"))
+                        .cloned()
+                        .unwrap_or(Value::Ref(0));
+                    return Ok(buf);
+                }
+                "close" | "flush" => return Ok(Value::Void),
+                _ => {}
+            }
+        }
+
+        // ---- Android surface: storage and the WebView shell --------------
+        if cdot == "android.content.Context" {
+            match name.as_str() {
+                "getFilesDir" => {
+                    let p = self.data_dir.to_string_lossy().to_string();
+                    let f = self.new_file(&p);
+                    return Ok(Value::Ref(f));
+                }
+                "getCacheDir" => {
+                    let p = self.data_dir.join("cache").to_string_lossy().to_string();
+                    let f = self.new_file(&p);
+                    return Ok(Value::Ref(f));
+                }
+                "getAssets" => {
+                    let a = self.new_holder("Landroid/content/res/AssetManager;");
+                    return Ok(Value::Ref(a));
+                }
+                _ => {}
+            }
+        }
+        if cdot == "android.content.res.AssetManager" && name == "open" {
+            let n = args
+                .get(1)
+                .and_then(|v| self.string_text(v))
+                .unwrap_or("")
+                .to_string();
+            let data = self.assets.get(&n).cloned().unwrap_or_default();
+            let t = self.type_index_for("Ljava/io/InputStream;");
+            let r = self.alloc(t);
+            self.streams.insert(r, Stream { data, pos: 0 });
+            return Ok(Value::Ref(r));
+        }
+        // The WebView is the app's whole UI, but its pixels come from a
+        // browser engine this runtime does not have. Getters return stable
+        // holders so the setup code keeps going; setters and loadUrl fall
+        // through to the default void return.
+        if cdot == "android.webkit.WebView" && name == "getSettings" {
+            let s = self.new_holder("Landroid/webkit/WebSettings;");
+            return Ok(Value::Ref(s));
+        }
+        if cdot == "android.webkit.WebSettings" && name == "getUserAgentString" {
+            let s = self.new_string("Mozilla/5.0 (Linux; Android 14; apknative) AppleWebKit/537.36");
+            return Ok(Value::Ref(s));
+        }
+        if cdot == "android.webkit.CookieManager" && name == "getInstance" {
+            let c = self.new_holder("Landroid/webkit/CookieManager;");
+            return Ok(Value::Ref(c));
+        }
+        if cdot == "org.json.JSONObject" && name == "quote" {
+            // org.json is framework surface on Android, not app code. The
+            // app embeds the result in a script, so escaping must be exact.
+            let s = args.first().and_then(|v| self.string_text(v)).unwrap_or("");
+            let mut out = String::with_capacity(s.len() + 2);
+            out.push('"');
+            for c in s.chars() {
+                match c {
+                    '"' => out.push_str("\\\""),
+                    '\\' => out.push_str("\\\\"),
+                    '\n' => out.push_str("\\n"),
+                    '\r' => out.push_str("\\r"),
+                    '\t' => out.push_str("\\t"),
+                    c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+                    c => out.push(c),
+                }
+            }
+            out.push('"');
+            let r = self.new_string(&out);
+            return Ok(Value::Ref(r));
+        }
+        if cdot == "android.graphics.Color" && name == "parseColor" {
+            let s = args
+                .first()
+                .and_then(|v| self.string_text(v))
+                .unwrap_or("#000000")
+                .trim_start_matches('#')
+                .to_string();
+            let v = u32::from_str_radix(&s, 16).unwrap_or(0);
+            // #RGB, #RRGGBB and #AARRGGBB, as Android accepts them.
+            let argb = match s.len() {
+                3 => {
+                    let (r, g, b) = (
+                        (v >> 8) & 0xf,
+                        (v >> 4) & 0xf,
+                        v & 0xf,
+                    );
+                    0xff00_0000 | (r << 20) | (r << 16) | (g << 12) | (g << 8) | (b << 4) | b
+                }
+                6 => 0xff00_0000 | v,
+                _ => v,
+            };
+            return Ok(Value::Int(argb as i32));
+        }
+
+        if name == "<init>" {
+            // A throwable's message is the only part of an uncaught exception
+            // that says what actually went wrong. Keep it so exception_text
+            // can report it instead of just the class name.
+            if (cdot.contains("Exception") || cdot.contains("Error") || cdot.contains("Throwable"))
+                && sig.contains("Ljava/lang/String;")
+            {
+                if let Some(Value::Ref(m)) = args.get(1) {
+                    if self.heap.get(*m as usize).map(|o| o.string.is_some()).unwrap_or(false) {
+                        if let Some(recv) = args.first().map(|v| v.as_ref()) {
+                            if let Some(o) = self.heap.get_mut(recv as usize) {
+                                o.fields.insert("detailMessage".into(), Value::Ref(*m));
+                            }
+                        }
+                    }
+                }
+            }
+            return Ok(Value::Void);
+        }
+        if name == "<clinit>" {
             return Ok(Value::Void);
         }
 
@@ -3202,10 +4031,31 @@ fn obj(&self, r: u32) -> Option<&Object> {
                 }
                 "equals" => {
                     let a = me.unwrap_or_default();
-                    let b = self
-                        .string_text(args.get(1).unwrap_or(&Value::Void))
-                        .unwrap_or("");
-                    return Ok(Value::Int(if a == b { 1 } else { 0 }));
+                    // String.equals(null) is false. Degrading a null argument
+                    // to "" made it true whenever the receiver was absent too,
+                    // which is how a scan past an array's end never stops.
+                    let eq = match self.string_text(args.get(1).unwrap_or(&Value::Void)) {
+                        Some(b) => a == b,
+                        None => false,
+                    };
+                    return Ok(Value::Int(if eq { 1 } else { 0 }));
+                }
+                "valueOf" => {
+                    // Static: the value is the first argument, there is no
+                    // receiver. char and boolean have their own spellings --
+                    // a char is its glyph, a boolean is true/false, not 1/0.
+                    let s = match args.first() {
+                        Some(Value::Int(i)) if sig.starts_with("(C)") => {
+                            char::from_u32(*i as u32).map(|c| c.to_string()).unwrap_or_default()
+                        }
+                        Some(Value::Int(i)) if sig.starts_with("(Z)") => {
+                            if *i != 0 { "true".into() } else { "false".into() }
+                        }
+                        Some(v) => self.describe(v),
+                        None => String::new(),
+                    };
+                    let r = self.new_string(&s);
+                    return Ok(Value::Ref(r));
                 }
                 "equalsIgnoreCase" => {
                     let a = me.unwrap_or_default().to_lowercase();
@@ -3313,6 +4163,63 @@ fn obj(&self, r: u32) -> Option<&Object> {
         if cdot == "java.lang.Thread" && name == "currentThread" {
             return Ok(Value::Ref(self.thread));
         }
+        if cdot == "java.lang.Thread" && name == "getStackTrace" {
+            return Ok(self.stack_trace());
+        }
+        // A Charset is a named codec. Nothing here transcodes text, so the
+        // name is the whole object -- but it has to be non-null: callers pass
+        // it straight into constructors that reject null.
+        if cdot == "java.nio.charset.Charset" {
+            match name.as_str() {
+                "forName" | "defaultCharset" => {
+                    let n = args
+                        .first()
+                        .and_then(|v| self.string_text(v))
+                        .unwrap_or("UTF-8")
+                        .to_string();
+                    let s = self.new_string(&n);
+                    let r = self.new_holder("Ljava/nio/charset/Charset;");
+                    self.heap[r as usize]
+                        .fields
+                        .insert("java.nio.charset.Charset:name".into(), Value::Ref(s));
+                    return Ok(Value::Ref(r));
+                }
+                "name" | "toString" => {
+                    let r = args.first().map(|v| v.as_ref()).unwrap_or(0);
+                    return Ok(self
+                        .heap
+                        .get(r as usize)
+                        .and_then(|o| o.fields.get("java.nio.charset.Charset:name"))
+                        .cloned()
+                        .unwrap_or(Value::Ref(0)));
+                }
+                "isSupported" => return Ok(Value::Int(1)),
+                _ => {}
+            }
+        }
+        if cdot == "java.lang.StackTraceElement" {
+            let recv = args.first().map(|v| v.as_ref()).unwrap_or(0);
+            let field = match name.as_str() {
+                "getClassName" => "className",
+                "getMethodName" => "methodName",
+                _ => "",
+            };
+            if !field.is_empty() {
+                let key = format!("java.lang.StackTraceElement:{field}");
+                return Ok(self
+                    .heap
+                    .get(recv as usize)
+                    .and_then(|o| o.fields.get(&key))
+                    .cloned()
+                    .unwrap_or(Value::Ref(0)));
+            }
+            if name == "getLineNumber" {
+                return Ok(Value::Int(-2));
+            }
+            if name == "getFileName" {
+                return Ok(Value::Ref(0));
+            }
+        }
         if cdot == "java.lang.Thread" && (name == "getId" || name == "hashCode") {
             return Ok(if name == "getId" {
                 Value::Long(1)
@@ -3378,6 +4285,22 @@ fn obj(&self, r: u32) -> Option<&Object> {
             return Ok(args.first().cloned().unwrap_or(Value::Ref(0)));
         }
         // Wrapping a map changes nothing: there is one thread to be safe from.
+        // A read-only view of a collection is the collection itself as far as
+        // reading goes -- and returning the same object keeps identity, which
+        // callers compare. Returning null instead made every consumer treat
+        // a populated set as empty.
+        if cdot == "java.util.Collections"
+            && matches!(
+                name.as_str(),
+                "unmodifiableSet"
+                    | "unmodifiableList"
+                    | "unmodifiableCollection"
+                    | "unmodifiableMap"
+                    | "unmodifiableSortedSet"
+            )
+        {
+            return Ok(args.first().cloned().unwrap_or(Value::Ref(0)));
+        }
         if cdot == "java.util.Collections" && name == "synchronizedMap" {
             return Ok(args.first().cloned().unwrap_or(Value::Ref(0)));
         }
@@ -4009,8 +4932,13 @@ fn obj(&self, r: u32) -> Option<&Object> {
                 .and_then(|o| o.represents);
             match name.as_str() {
                 "getName" => {
-                    let n = represented
-                        .map(|t| self.d().class_name(t).replace('/', "."))
+                    // The represented type index lives in the Class object's
+                    // own DEX, which is not necessarily the running one.
+                    let n = args
+                        .first()
+                        .and_then(|v| self.obj(v.as_ref()))
+                        .and_then(|o| o.represents.map(|t| (o.dex, t)))
+                        .map(|(d, t)| self.dexes[d].class_name(t).replace('/', "."))
                         .unwrap_or_default();
                     let r = self.new_string(&n);
                     return Ok(Value::Ref(r));
@@ -4380,8 +5308,15 @@ fn obj(&self, r: u32) -> Option<&Object> {
 
         // An ArrayDeque-style iterator works on any holder; java/util/* above
         // already answers collection instances, so reaching here means the
-        // receiver was Iterable-typed on a stub object.
-        if cdot == "java.lang.Iterable" && name == "iterator" {
+        // receiver was Iterable-typed on a stub object. Collection, Set and
+        // List all declare iterator() themselves, so the call site names them
+        // just as often as Iterable.
+        if (cdot == "java.lang.Iterable"
+            || cdot == "java.util.Collection"
+            || cdot == "java.util.Set"
+            || cdot == "java.util.List")
+            && name == "iterator"
+        {
             let items: Vec<Value> = self
                 .obj(args.first().map(|v| v.as_ref()).unwrap_or(0))
                 .and_then(|o| o.elems.clone())
@@ -4739,6 +5674,17 @@ fn obj(&self, r: u32) -> Option<&Object> {
             let idx = self.new_holder("Ljava/util/ArrayList;");
             self.heap[idx as usize].elems =
                 Some(vec![args.first().cloned().unwrap_or(Value::Ref(0))]);
+            return Ok(Value::Ref(idx));
+        }
+        if cdot == "java.util.Collections" && name == "singleton" {
+            let idx = self.new_holder("Ljava/util/HashSet;");
+            self.heap[idx as usize].elems =
+                Some(vec![args.first().cloned().unwrap_or(Value::Ref(0))]);
+            return Ok(Value::Ref(idx));
+        }
+        if cdot == "java.util.Collections" && name == "emptySet" {
+            let idx = self.new_holder("Ljava/util/HashSet;");
+            self.heap[idx as usize].elems = Some(Vec::new());
             return Ok(Value::Ref(idx));
         }
         if cdot == "java.util.Arrays" && name == "asList" {

@@ -53,11 +53,40 @@ pub struct ClassData {
     pub virtual_methods: Vec<EncodedMethod>,
 }
 
+/// One `try` range: code units `[start_addr, start_addr + insn_count)` are
+/// guarded, and `handler_off` names their catch list inside the handlers table.
+#[derive(Debug, Clone)]
+pub struct TryItem {
+    pub start_addr: u32,
+    pub insn_count: u16,
+    pub handler_off: u16,
+}
+
+/// One catch clause. `type_idx` is the caught type; `None` is the catch-all.
+#[derive(Debug, Clone)]
+pub struct CatchHandler {
+    pub type_idx: Option<TypeIdx>,
+    pub addr: u32,
+}
+
 #[derive(Debug, Clone)]
 pub struct CodeItem {
     pub registers_size: u16,
     pub ins_size: u16,
+    pub tries: Vec<TryItem>,
+    /// `handler_off` -> clauses in source order (specific types first, the
+    /// catch-all last), which is the order the JVM matches them in.
+    pub handlers: Vec<(u16, Vec<CatchHandler>)>,
     pub insns: Vec<u16>,
+}
+
+impl CodeItem {
+    pub fn catch_clauses(&self, handler_off: u16) -> Option<&[CatchHandler]> {
+        self.handlers
+            .iter()
+            .find(|(off, _)| *off == handler_off)
+            .map(|(_, hs)| hs.as_slice())
+    }
 }
 
 /// Bounds-checked little-endian reader.
@@ -99,6 +128,25 @@ impl<'a> R<'a> {
         ]);
         self.p += 4;
         Ok(v)
+    }
+    fn pos(&self) -> usize {
+        self.p
+    }
+    fn sleb128(&mut self) -> Result<i32, String> {
+        let mut result: i32 = 0;
+        let mut shift = 0;
+        for _ in 0..5 {
+            let b = self.u8()?;
+            result |= ((b & 0x7f) as i32) << shift;
+            shift += 7;
+            if b & 0x80 == 0 {
+                if shift < 32 && b & 0x40 != 0 {
+                    result |= -1 << shift;
+                }
+                return Ok(result);
+            }
+        }
+        Err("sleb128 longer than 5 bytes".into())
     }
     fn uleb128(&mut self) -> Result<u32, String> {
         let mut result: u32 = 0;
@@ -351,7 +399,7 @@ impl Dex {
         let registers_size = r.u16()?;
         let ins_size = r.u16()?;
         r.u16()?; // outs_size
-        r.u16()?; // tries_size
+        let tries_size = r.u16()?;
         let _debug_info_off = r.u32()?;
         let insns_size = r.u32()? as usize;
         let mut insns = Vec::with_capacity(insns_size);
@@ -360,9 +408,53 @@ impl Dex {
         }
         // Pad so a few wide-format instructions at the tail can't panic.
         insns.resize(insns.len() + 8, 0);
+
+        // try_item[] is 4-byte aligned: an odd instruction count leaves a
+        // padding unit before it.
+        let mut tries = Vec::new();
+        let mut handlers = Vec::new();
+        if tries_size > 0 {
+            if insns_size % 2 == 1 {
+                r.u16()?;
+            }
+            for _ in 0..tries_size {
+                tries.push(TryItem {
+                    start_addr: r.u32()?,
+                    insn_count: r.u16()?,
+                    handler_off: r.u16()?,
+                });
+            }
+            // The encoded handler list follows the try items. Offsets in
+            // try_item are relative to the start of this list (its own
+            // uleb128 size included), so record each handler as it parses.
+            let list_start = r.pos();
+            let n = r.uleb128()?;
+            for _ in 0..n {
+                let handler_off = (r.pos() - list_start) as u16;
+                let size = r.sleb128()?;
+                let mut clauses = Vec::new();
+                for _ in 0..size.unsigned_abs() {
+                    let type_idx = r.uleb128()? as TypeIdx;
+                    let addr = r.uleb128()?;
+                    clauses.push(CatchHandler {
+                        type_idx: Some(type_idx),
+                        addr,
+                    });
+                }
+                if size <= 0 {
+                    clauses.push(CatchHandler {
+                        type_idx: None,
+                        addr: r.uleb128()?,
+                    });
+                }
+                handlers.push((handler_off, clauses));
+            }
+        }
         Ok(CodeItem {
             registers_size,
             ins_size,
+            tries,
+            handlers,
             insns,
         })
     }
