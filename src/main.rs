@@ -81,6 +81,10 @@ fn main() -> ExitCode {
             }
         };
     }
+    if argv.len() == 2 && matches!(argv[1].as_str(), "-h" | "--help" | "help") {
+        print!("{USAGE}");
+        return ExitCode::SUCCESS;
+    }
     if argv.len() < 3 {
         print!("{USAGE}");
         return ExitCode::from(2);
