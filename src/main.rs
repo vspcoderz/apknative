@@ -16,8 +16,12 @@ const USAGE: &str = "\
 apknative — run Android apps without an emulator
 
 USAGE:
+  apknative                                open the window (GUI)
+  apknative <app.apk>                      open the window with this APK selected
   apknative gui [app.apk]                  open a window to add and run APKs
   apknative run <file.apk|classes.dex> [--entry <Class.method>] [--simulate-page]
+  apknative live <file.apk> [--headless] [--duration-ms N] [--eval JS]...
+                      [--width 412] [--height 915] [--browser <path>] [--url <url>]
   apknative screenshot <file.apk> [out.png] [--width 412] [--height 915]
                       [--wait-ms 800] [--timeout-ms 20000] [--browser <path>]
                       [--url <url>]
@@ -36,17 +40,43 @@ NOTES:
   (URL, user-agent, injected scripts, JS interfaces), then replays that into
   a headless Linux Chromium -- found on PATH or set with APKNATIVE_BROWSER --
   and writes a PNG. No emulator involved.
+
+  `live` is the interactive version: it opens a real browser window on the
+  app's page and keeps the APK running -- every call the page makes into the
+  app's JS bridge (window.WynkAndroid.postMessage(...)) is dispatched into
+  the app's own bytecode, and scripts the app evaluates go back into the
+  page. Close the window to end it. --headless (with --duration-ms and
+  --eval) runs the same session scripted, for tests. Any APK works: WebView
+  apps get the live page, and every app gets its Activity lifecycle, logs,
+  toasts and prefs run by the interpreter.
+
+  An .apks bundle (APK set) is accepted by every command: its base plus every
+  split APK's DEX files are loaded as one app.
 ";
 
 fn main() -> ExitCode {
     let argv: Vec<String> = env::args().collect();
-    // The GUI takes at most one optional APK path to pre-select.
-    if argv.len() >= 2 && argv[1] == "gui" {
-        let initial = argv.get(2).map(std::path::PathBuf::from);
+    // No arguments (or a bare APK path) opens the GUI — it's the primary
+    // interface; the CLI subcommands below remain for scripting.
+    let gui_initial = if argv.len() == 1 {
+        Some(None)
+    } else if argv.len() == 2 && argv[1] == "gui" {
+        Some(None)
+    } else if argv.len() == 3 && argv[1] == "gui" {
+        Some(argv.get(2).map(std::path::PathBuf::from))
+    } else if argv.len() == 2
+        && (argv[1].ends_with(".apk") || argv[1].ends_with(".apks") || argv[1].ends_with(".dex"))
+    {
+        Some(argv.get(1).map(std::path::PathBuf::from))
+    } else {
+        None
+    };
+    if let Some(initial) = gui_initial {
         return match gui::run_gui(initial) {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
-                eprintln!("error: {e}");
+                eprintln!("error: {e} (no display? the CLI works headless: try `run`, `live` or `screenshot`)");
+                print!("{USAGE}");
                 ExitCode::FAILURE
             }
         };
@@ -57,6 +87,7 @@ fn main() -> ExitCode {
     }
     let result = match argv[1].as_str() {
         "run" => cmd_run(&argv[2], &argv[3..]),
+        "live" => cmd_live(&argv[2], &argv[3..]),
         "screenshot" => cmd_screenshot(&argv[2], &argv[3..]),
         "manifest" => cmd_manifest(&argv[2]),
         "info" => cmd_info(&argv[2]),
@@ -81,6 +112,27 @@ fn main() -> ExitCode {
 enum Source {
     Dex(Vec<u8>),
     Apk(zip::Zip),
+    /// An `.apks` bundle: the base APK first, then its splits in load order.
+    Apks(Vec<zip::Zip>),
+}
+
+impl Source {
+    /// The APK whose manifest is the app's manifest (base first).
+    fn base_apk(&self) -> Option<&zip::Zip> {
+        match self {
+            Source::Apk(z) => Some(z),
+            Source::Apks(zs) => zs.first(),
+            Source::Dex(_) => None,
+        }
+    }
+    /// Every APK in the source, base first.
+    fn apks(&self) -> Vec<&zip::Zip> {
+        match self {
+            Source::Apk(z) => vec![z],
+            Source::Apks(zs) => zs.iter().collect(),
+            Source::Dex(_) => Vec::new(),
+        }
+    }
 }
 
 fn open(path: &str) -> Result<Source, String> {
@@ -89,6 +141,50 @@ fn open(path: &str) -> Result<Source, String> {
         return Ok(Source::Dex(data));
     }
     let z = zip::Zip::open(data).map_err(|e| format!("{path}: {e}"))?;
+    // An .apks bundle is a ZIP of APKs (base + splits): load every contained
+    // APK as one app, base first, so multidex and split-provided classes all
+    // resolve. Detected by content (nested *.apk entries, no classes.dex at
+    // the top level) as well as by the .apks extension.
+    let names = z.names()?;
+    let nested_apks: Vec<String> = names
+        .iter()
+        .filter(|n| n.ends_with(".apk"))
+        .cloned()
+        .collect();
+    let has_top_dex = names
+        .iter()
+        .any(|n| n.starts_with("classes") && n.ends_with(".dex"));
+    if !nested_apks.is_empty() && !has_top_dex {
+        // Base first (`base.apk`, `*-master.apk`, or the unsuffixed APK),
+        // splits after it in name order.
+        let base_key = |n: &String| -> (u8, String) {
+            let lower = n.to_lowercase();
+            let rank = if lower.contains("base.apk") || lower.contains("/base") {
+                0
+            } else if lower.contains("master") {
+                1
+            } else if !lower.contains("config.") && !lower.contains("split") {
+                2
+            } else {
+                3
+            };
+            (rank, n.clone())
+        };
+        let mut ordered = nested_apks.clone();
+        ordered.sort_by_key(base_key);
+        let mut zips = Vec::new();
+        for n in ordered {
+            let bytes = z.read(&n)?;
+            match zip::Zip::open(bytes) {
+                Ok(inner) => zips.push(inner),
+                Err(e) => eprintln!("apknative: skipping {n} in the APK set: {e}"),
+            }
+        }
+        if zips.is_empty() {
+            return Err(format!("{path}: APK set contains no readable APK"));
+        }
+        return Ok(Source::Apks(zips));
+    }
     Ok(Source::Apk(z))
 }
 
@@ -116,6 +212,24 @@ fn all_dexes(src: &Source) -> Result<Vec<(String, Vec<u8>)>, String> {
             }
             Ok(v)
         }
+        Source::Apks(zips) => {
+            let mut v = Vec::new();
+            for (i, z) in zips.iter().enumerate() {
+                let mut dexes: Vec<String> = z
+                    .names()?
+                    .into_iter()
+                    .filter(|n| n.starts_with("classes") && n.ends_with(".dex"))
+                    .collect();
+                dexes.sort();
+                for n in dexes {
+                    v.push((format!("apk{i}/{n}"), z.read(&n)?));
+                }
+            }
+            if v.is_empty() {
+                return Err("APK set contains no classes.dex".into());
+            }
+            Ok(v)
+        }
     }
 }
 
@@ -129,11 +243,14 @@ fn load_runtime(path: &str) -> Result<(Runtime, Source), String> {
         .map(|(_, raw)| Dex::parse(raw.clone()))
         .collect::<Result<_, _>>()?;
     let mut rt = Runtime::new(parsed);
-    if let Source::Apk(z) = &src {
+    if !matches!(src, Source::Dex(_)) {
         let mut assets = std::collections::HashMap::new();
-        for name in z.names()? {
-            if let Some(rel) = name.strip_prefix("assets/") {
-                assets.insert(rel.to_string(), z.read(&name)?);
+        // Base APK first; a split's asset only wins if the base lacks it.
+        for z in src.apks() {
+            for name in z.names()? {
+                if let Some(rel) = name.strip_prefix("assets/") {
+                    assets.entry(rel.to_string()).or_insert(z.read(&name)?);
+                }
             }
         }
         rt.set_assets(assets);
@@ -142,7 +259,11 @@ fn load_runtime(path: &str) -> Result<(Runtime, Source), String> {
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_else(|| "app".into());
         rt.set_data_dir(std::env::temp_dir().join("apknative-data").join(stem));
-        if let Ok(manifest) = z.read("AndroidManifest.xml") {
+        let manifest = src
+            .base_apk()
+            .map(|z| z.read("AndroidManifest.xml"))
+            .unwrap_or(Err("no manifest".into()));
+        if let Ok(manifest) = manifest {
             if let Ok(root) = axml::parse(&manifest) {
                 // The document root wraps <manifest>, which carries package=.
                 let pkg = root
@@ -160,9 +281,9 @@ fn load_runtime(path: &str) -> Result<(Runtime, Source), String> {
 }
 
 fn launcher_activity_of(src: &Source) -> Result<String, String> {
-    let manifest = match src {
-        Source::Apk(z) => z.read("AndroidManifest.xml")?,
-        Source::Dex(_) => return Err("no `main(String[])` in this DEX".into()),
+    let manifest = match src.base_apk() {
+        Some(z) => z.read("AndroidManifest.xml")?,
+        None => return Err("no `main(String[])` in this DEX".into()),
     };
     let root = axml::parse(&manifest)?;
     axml::launcher_activity(&root)
@@ -232,6 +353,144 @@ fn cmd_run(path: &str, rest: &[String]) -> Result<(), String> {
     for line in rt.webview_summary() {
         println!("apknative: {line}");
     }
+    if !rt.webviews.is_empty() {
+        println!(
+            "apknative: `run` executes the lifecycle once and exits by design.\n\
+             apknative: to keep this app running and use it, run:  ./apknative live {path}\n\
+             apknative: or open the window with:  ./apknative gui {path}"
+        );
+    }
+    Ok(())
+}
+
+/// `live`: run the app and keep it running against a real browser window,
+/// dispatching page -> bridge calls into the app's bytecode and app ->
+/// page script evaluations back out. Any APK works: apps with a WebView get
+/// the live page; every app gets its Activity lifecycle (already run above)
+/// and logs.
+fn cmd_live(path: &str, rest: &[String]) -> Result<(), String> {
+    let mut headless = false;
+    let mut duration_ms: Option<u64> = None;
+    let mut evals: Vec<String> = Vec::new();
+    let mut width: u32 = 412;
+    let mut height: u32 = 915;
+    let mut browser_path: Option<String> = None;
+    let mut url_override: Option<String> = None;
+    let mut profile: Option<String> = None;
+    let mut i = 0;
+    while i < rest.len() {
+        let flag = rest[i].as_str();
+        let take = |i: &mut usize| -> Result<String, String> {
+            let v = rest
+                .get(*i + 1)
+                .cloned()
+                .ok_or_else(|| format!("missing value for `{flag}`"))?;
+            *i += 2;
+            Ok(v)
+        };
+        match flag {
+            "--headless" => {
+                headless = true;
+                i += 1;
+            }
+            "--duration-ms" => {
+                duration_ms = Some(take(&mut i)?.parse().map_err(|_| "--duration-ms expects a number")?)
+            }
+            "--eval" => evals.push(take(&mut i)?),
+            "--width" => width = take(&mut i)?.parse().map_err(|_| "--width expects a number")?,
+            "--height" => {
+                height = take(&mut i)?.parse().map_err(|_| "--height expects a number")?
+            }
+            "--browser" => browser_path = Some(take(&mut i)?),
+            "--url" => url_override = Some(take(&mut i)?),
+            "--profile" => profile = Some(take(&mut i)?),
+            other => return Err(format!("unknown flag `{other}`")),
+        }
+    }
+
+    let (mut rt, src) = load_runtime(path)?;
+    let activity = launcher_activity_of(&src)?;
+    println!("no main(); launching Activity: {activity}");
+    let t0 = std::time::Instant::now();
+    rt.run_activity(&activity)?;
+    let injected = rt.simulate_webview_page_load();
+    println!(
+        "apknative: lifecycle + page simulation in {:?} ({} steps, +{injected} injected script(s))",
+        t0.elapsed(),
+        rt.steps_executed()
+    );
+
+    let Some((_, state)) = rt.primary_webview() else {
+        // No WebView: the app is a plain/Compose Activity. Its lifecycle has
+        // already run; drain anything it posted and report honestly.
+        rt.drain_posted_runnables();
+        println!("apknative-live: this APK has no WebView, so there is no page to open.");
+        println!("apknative-live: its Activity ran in the interpreter; output above.");
+        for line in rt.webview_summary() {
+            println!("apknative: {line}");
+        }
+        return Ok(());
+    };
+
+    let mut scripts: Vec<String> = Vec::new();
+    for s in state
+        .document_start_scripts
+        .iter()
+        .chain(rt.document_start_scripts.iter())
+        .chain(state.evaluated_scripts.iter())
+    {
+        if !scripts.contains(s) {
+            scripts.push(s.clone());
+        }
+    }
+    let mut interfaces: Vec<String> = Vec::new();
+    for name in state
+        .js_interfaces
+        .iter()
+        .chain(rt.web_message_listeners.iter())
+    {
+        if !interfaces.contains(name) {
+            interfaces.push(name.clone());
+        }
+    }
+    println!(
+        "apknative-live: page {} | interfaces {:?} | {} injected script(s)",
+        url_override
+            .as_deref()
+            .or(state.url.as_deref())
+            .unwrap_or("<data>"),
+        interfaces,
+        scripts.len()
+    );
+
+    let stem = std::path::Path::new(path)
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "app".into());
+    let profile_dir = profile
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::env::temp_dir().join("apknative-live").join(&stem));
+    if headless && duration_ms.is_none() {
+        duration_ms = Some(3000);
+    }
+    let req = browser::LiveRequest {
+        url: url_override.or_else(|| state.url.clone()),
+        html: state.html.clone(),
+        html_base_url: state.html_base_url.clone(),
+        user_agent: state.user_agent.clone(),
+        width,
+        height,
+        scripts,
+        js_interfaces: interfaces,
+        browser: browser_path,
+        profile_dir,
+        headless,
+        duration_ms,
+        evals,
+        timeout_ms: 20_000,
+    };
+    let title = browser::live(&req, &mut rt)?;
+    println!("apknative-live: session ended (title: {title})");
     Ok(())
 }
 
@@ -378,9 +637,9 @@ fn cmd_screenshot(path: &str, rest: &[String]) -> Result<(), String> {
 
 fn cmd_manifest(path: &str) -> Result<(), String> {
     let src = open(path)?;
-    let z = match src {
-        Source::Apk(z) => z,
-        Source::Dex(_) => return Err("not an APK (no archive)".into()),
+    let z = match src.base_apk() {
+        Some(z) => z,
+        None => return Err("not an APK (no archive)".into()),
     };
     let data = z.read("AndroidManifest.xml")?;
     let root = axml::parse(&data)?;

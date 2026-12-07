@@ -47,21 +47,24 @@ Emulators virtualise a whole Android device — kernel, framework, GPU, the lot 
 ```sh
 cargo build --release
 
-./target/release/apknative run app.apk                       # run an APK (launcher Activity)
+./target/release/apknative run app.apk                       # run an APK (launcher Activity, exits)
 ./target/release/apknative run app.apk --simulate-page       # + drive its WebViewClient callbacks
+./target/release/apknative live app.apk                      # LIVE: interactive browser window, app keeps running
 ./target/release/apknative screenshot app.apk out.png        # run it and render its WebView to a PNG
-./target/release/apknative gui                               # window: add APKs, Run, Screenshot
-./target/release/apknative gui app.apk                       # GUI with the APK pre-selected
+./target/release/apknative                                   # bare invocation opens the GUI
+./target/release/apknative app.apk                           # GUI with this APK pre-selected
+./target/release/apknative gui app.apk                       # same, explicit
 ```
 
 No command? `apknative --help` prints the full usage.
 
 ## GUI
 
-`apknative gui [app.apk]` opens a window to manage and launch APKs:
+Bare `./apknative` (or `./apknative app.apk`) opens the window directly — the GUI is the primary interface now; the CLI subcommands remain for scripting. The window lets you manage and launch APKs:
 
 - **Add APK…** file picker, a path field, or drag-and-drop onto the window
 - APK list with remove buttons; a **Selected APK** panel showing path, size, DEX count, package and launcher activity (read from the manifest)
+- **Launch app** — opens the app live (a real browser window for WebView apps; page↔app bridge traffic flows both ways)
 - **Run** — streams the app's output live; **Stop** — kills the child
 - **Screenshot** — runs the app, renders its WebView, and shows the resulting PNG in the preview pane (also saved next to the APK as `<name>-screenshot.png`)
 - Status line with elapsed time while a run is in flight
@@ -88,6 +91,14 @@ apknative: page title: WYNK Music
 ```
 
 Note what's app-controlled here: the URL, the user-agent (the APK appends `WYNKAndroid/0.2.1` itself), the document-start script (the APK's `assets/wynk.js`, with its `__DEVICE__` placeholder already substituted by app bytecode), and the `WynkAndroid` JS bridge name. apknative runs the setup; Chromium renders it.
+
+## Live mode: the whole app, interactively
+
+`apknative live <apk>` is the opposite of a one-shot screenshot: it keeps the app running. For a WebView-backed app it opens a real Chromium window on the app's page (the app's own URL, user-agent and injected scripts), with a persistent browser profile — log in, click around, browse, play. Every call the page makes into the app's JS bridge (e.g. Wynk's `window.WynkAndroid.postMessage({media: …})`) is dispatched into the app's own bytecode in the interpreter, and scripts the app evaluates in response (inset adjustments, media commands) are sent straight back into the page. Bridge traffic is logged as `[bridge]` / `[evaluate]` lines.
+
+Any APK works with `live`: WebView apps get the interactive window; every other app gets its full Activity lifecycle executed by the interpreter (logs, toasts, preferences, `startActivity` calls reported). Plain dex programs with a `main` run to completion. `run` remains the one-shot version — it executes the lifecycle once and exits by design, and now says so (with the `live`/`gui` follow-up command) whenever the app had a WebView.
+
+Scripted/headless live sessions (same machinery, no window): `--headless --duration-ms N --eval "document.title"`. `.apks` bundles (APK sets from APKMirror et al.) are accepted by every command — base plus splits load as one app.
 
 ## How it works
 
@@ -125,6 +136,7 @@ Two details worth knowing:
 | Command | What it does |
 |---|---|
 | `apknative run <app.apk\|classes.dex> [--entry Class.method] [--simulate-page]` | Run a `main(String[])` if present, else the launcher Activity's `onCreate/onStart/onResume`. `--simulate-page` additionally drives the app's `WebViewClient` (`onPageStarted`/`onPageFinished`) and drains `Handler.post` runnables, capturing injected scripts. |
+| `apknative live <app.apk> [--headless] [--duration-ms N] [--eval JS]... [--width 412] [--height 915] [--browser PATH] [--url URL] [--profile DIR]` | Run the app and keep it alive: WebView apps open in a real browser window with the app's bridge dispatched into its bytecode (close the window to stop). `--headless` runs the same session scripted. |
 | `apknative screenshot <app.apk> [out.png] [--width 412] [--height 915] [--wait-ms 800] [--timeout-ms 20000] [--browser PATH] [--url URL]` | Run the app, capture its WebView, render it in a headless Linux browser, write a PNG (default name: `<apk-stem>-screenshot.png`). Output size is verified against the requested dimensions. |
 | `apknative gui [app.apk]` | Open the window (APK picker/list, Run, Screenshot with in-window preview). |
 | `apknative manifest <app.apk>` | Decode and print `AndroidManifest.xml`, plus the resolved launcher activity. |
@@ -158,7 +170,7 @@ A Compose app's screen composable runs to completion and emits a real node tree,
 
 Measured on the Wynk APK (single DEX, 830 classes):
 
-- Full Activity lifecycle: **~3–5 ms** (2,938 interpreted steps)
+- Full Activity lifecycle: **~3–14 ms** (Wynk: 2,938 steps; sand:box/AppCompat game: 8,226 steps, clean exit)
 - `run` invocation (process start included): **~10 ms**
 - `screenshot` end-to-end: **~2.5 s**, dominated by the page's own network + render, not the interpreter
 

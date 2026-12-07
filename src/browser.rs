@@ -14,8 +14,10 @@
 //! `firefox` on PATH, then a Playwright-managed Chromium under
 //! `~/.cache/ms-playwright` (what CI containers have).
 
+use crate::runtime::Runtime;
 use base64::Engine;
 use serde_json::{json, Value as Json};
+use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
@@ -407,17 +409,13 @@ fn capture_chromium(
     result
 }
 
-fn capture_chromium_inner(
-    child: &mut Child,
-    req: &CaptureRequest,
-    out: &Path,
-    _warnings: &mut Vec<String>,
-) -> Result<String, String> {
-    // Find the DevTools port from the browser's stderr.
+/// Read the browser's stderr until it announces its DevTools websocket,
+/// and return the port it is listening on.
+fn wait_devtools_port(child: &mut Child) -> Result<u16, String> {
     let stderr = child
         .stderr
         .take()
-        .ok_or_else(|| "browser stderr was notpiped".to_string())?;
+        .ok_or_else(|| "browser stderr was not piped".to_string())?;
     let (tx, rx) = channel::<String>();
     std::thread::spawn(move || {
         for line in BufReader::new(stderr).lines().map_while(Result::ok) {
@@ -459,36 +457,45 @@ fn capture_chromium_inner(
     let after_host = ws_url
         .strip_prefix("ws://")
         .ok_or_else(|| format!("unexpected DevTools URL: {ws_url}"))?;
-    let port: u16 = after_host
+    after_host
         .split('/')
         .next()
         .and_then(|h| h.rsplit(':').next())
         .and_then(|p| p.parse().ok())
-        .ok_or_else(|| format!("DevTools URL has no port: {ws_url}"))?;
+        .ok_or_else(|| format!("DevTools URL has no port: {ws_url}"))
+}
 
-    // Poll /json/list for the initial about:blank page target.
+/// Poll `/json/list` for the initial page target's websocket URL.
+fn page_ws_url(port: u16) -> Result<String, String> {
     let deadline = Instant::now() + Duration::from_secs(20);
-    let page_ws = loop {
+    loop {
         if Instant::now() >= deadline {
             return Err("browser page target never appeared on /json/list".into());
         }
-        match http_json_list(port) {
-            Ok(list) => {
-                if let Some(arr) = list.as_array() {
-                    if let Some(page) = arr
-                        .iter()
-                        .find(|t| t.get("type").and_then(|v| v.as_str()) == Some("page"))
-                    {
-                        if let Some(u) = page.get("webSocketDebuggerUrl").and_then(|v| v.as_str()) {
-                            break u.to_string();
-                        }
+        if let Ok(list) = http_json_list(port) {
+            if let Some(arr) = list.as_array() {
+                if let Some(page) = arr
+                    .iter()
+                    .find(|t| t.get("type").and_then(|v| v.as_str()) == Some("page"))
+                {
+                    if let Some(u) = page.get("webSocketDebuggerUrl").and_then(|v| v.as_str()) {
+                        return Ok(u.to_string());
                     }
                 }
             }
-            Err(_) => {}
         }
         std::thread::sleep(Duration::from_millis(200));
-    };
+    }
+}
+
+fn capture_chromium_inner(
+    child: &mut Child,
+    req: &CaptureRequest,
+    out: &Path,
+    _warnings: &mut Vec<String>,
+) -> Result<String, String> {
+    let port = wait_devtools_port(child)?;
+    let page_ws = page_ws_url(port)?;
 
     let (ws, _resp) =
         tungstenite::connect(&page_ws).map_err(|e| format!("CDP connect to {page_ws}: {e}"))?;
@@ -618,4 +625,440 @@ fn bridge_stub(interfaces: &[String]) -> String {
         ));
     }
     out
+}
+
+// ---- Live (interactive) session -------------------------------------------
+//
+// A live session differs from a screenshot in two ways: the browser window
+// stays open for the user to drive, and the CDP binding carries page calls
+// back into the interpreter, whose bridge object runs the app's own
+// postMessage handling. Scripts the app then evaluates land back in the
+// page. Both directions are pumped from one event loop.
+
+pub struct LiveRequest {
+    pub url: Option<String>,
+    pub html: Option<String>,
+    pub html_base_url: Option<String>,
+    pub user_agent: Option<String>,
+    pub width: u32,
+    pub height: u32,
+    pub scripts: Vec<String>,
+    pub js_interfaces: Vec<String>,
+    pub browser: Option<String>,
+    /// Persistent profile (cookies/localStorage survive across launches,
+    /// like the real app's WebView data dir).
+    pub profile_dir: PathBuf,
+    /// Headless (for testing/scripted runs). Default headed: a real window.
+    pub headless: bool,
+    /// How long to keep the session open when scripted; `None` = until the
+    /// user closes the browser window.
+    pub duration_ms: Option<u64>,
+    /// JS snippets to evaluate once the page is up (demo/test scripting).
+    pub evals: Vec<String>,
+    pub timeout_ms: u64,
+}
+
+/// Document-start stub for live mode: every `window.<iface>.<method>(...)`
+/// becomes a binding call carrying `{iface, method, args}` as JSON. Calls
+/// made before the binding exists queue and flush after load.
+fn live_bridge_stub(interfaces: &[String]) -> String {
+    let mut out = String::from(
+        "window.__apknativeBridgeQueue=[];\n\
+         window.__apknativeSend=(s)=>{try{if(window.__apknativeBridge){window.__apknativeBridge(s);}else{window.__apknativeBridgeQueue.push(s);}}catch(e){}};\n\
+         window.__apknativeFlush=()=>{try{while(window.__apknativeBridgeQueue.length&&window.__apknativeBridge){window.__apknativeBridge(window.__apknativeBridgeQueue.shift());}}catch(e){}};\n",
+    );
+    for name in interfaces {
+        let q = serde_json::to_string(name).unwrap_or_else(|_| "\"\"".into());
+        out.push_str(&format!(
+            "try{{window[{q}]=window[{q}]||new Proxy({{}},{{get:(t,p)=>{{ \
+             if(p==='then'||typeof p==='symbol')return undefined; \
+             return (...a)=>{{try{{window.__apknativeSend(JSON.stringify({{iface:{q},method:String(p),args:a.map(x=>typeof x==='string'?x:JSON.stringify(x))}}));}}catch(e){{}}}};}} }});}}catch(e){{}}\n",
+            q = q
+        ));
+    }
+    out
+}
+
+fn truncate(s: &str, n: usize) -> String {
+    if s.chars().count() <= n {
+        s.to_string()
+    } else {
+        format!("{}…", s.chars().take(n).collect::<String>())
+    }
+}
+
+/// CDP client that also collects `Runtime.bindingCalled` events instead of
+/// discarding them (the plain `Cdp` above drops everything but responses).
+struct LiveCdp {
+    ws: Ws,
+    next_id: u64,
+    bindings: VecDeque<String>,
+}
+
+impl LiveCdp {
+    fn send(&mut self, method: &str, params: Json) -> u64 {
+        self.next_id += 1;
+        let id = self.next_id;
+        let msg = json!({ "id": id, "method": method, "params": params });
+        let _ = self
+            .ws
+            .send(tungstenite::Message::Text(msg.to_string().into()));
+        id
+    }
+
+    /// Read one frame. `Ok(None)` means "nothing arrived within the socket
+    /// timeout" (or a non-text frame); binding calls are queued.
+    fn pump_read(&mut self) -> Result<Option<Json>, String> {
+        match self.ws.read() {
+            Ok(tungstenite::Message::Text(t)) => {
+                let value: Json =
+                    serde_json::from_str(&t).map_err(|e| format!("CDP frame is not JSON: {e}"))?;
+                if value.get("method").and_then(|v| v.as_str()) == Some("Runtime.bindingCalled") {
+                    if let Some(payload) = value.pointer("/params/payload").and_then(|v| v.as_str())
+                    {
+                        self.bindings.push_back(payload.to_string());
+                    }
+                    return Ok(None);
+                }
+                Ok(Some(value))
+            }
+            Ok(tungstenite::Message::Close(_)) => Err("browser closed the CDP socket".into()),
+            Ok(_) => Ok(None),
+            Err(tungstenite::Error::Io(ref e))
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                Ok(None)
+            }
+            Err(e) => Err(format!("CDP read: {e}")),
+        }
+    }
+
+    fn call(&mut self, method: &str, params: Json) -> Result<Json, String> {
+        let id = self.send(method, params);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            match self.pump_read()? {
+                Some(value) => {
+                    if value.get("id").and_then(|v| v.as_u64()) != Some(id) {
+                        continue;
+                    }
+                    if let Some(err) = value.get("error") {
+                        return Err(format!("CDP {method} failed: {err}"));
+                    }
+                    return Ok(value.get("result").cloned().unwrap_or(Json::Null));
+                }
+                None => {
+                    if Instant::now() >= deadline {
+                        return Err(format!("CDP {method} timed out"));
+                    }
+                }
+            }
+        }
+    }
+
+    fn evaluate(&mut self, expression: &str) -> Result<Json, String> {
+        let r = self.call(
+            "Runtime.evaluate",
+            json!({ "expression": expression, "returnByValue": true }),
+        )?;
+        Ok(r.get("result")
+            .and_then(|v| v.get("value"))
+            .cloned()
+            .unwrap_or(Json::Null))
+    }
+
+    /// Read frames for a while, queueing binding calls, until `dur` passes
+    /// or the socket closes (reported as `Err`).
+    fn pump_for(&mut self, dur: Duration) -> Result<(), String> {
+        let deadline = Instant::now() + dur;
+        while Instant::now() < deadline {
+            self.pump_read()?;
+        }
+        Ok(())
+    }
+}
+
+/// Forward queued binding calls into the interpreter, then forward any
+/// scripts the app evaluated in response back into the page. Bounded so a
+/// chatty page cannot spin the loop forever in one pass.
+fn drain_live_bindings(
+    cdp: &mut LiveCdp,
+    rt: &mut Runtime,
+    forwarded_evals: &mut usize,
+) -> Result<(), String> {
+    let mut steps = 0usize;
+    while let Some(payload) = cdp.bindings.pop_front() {
+        steps += 1;
+        if steps > 200 {
+            break;
+        }
+        let parsed: Json = serde_json::from_str(&payload).unwrap_or(Json::Null);
+        let iface = parsed
+            .get("iface")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let method = parsed
+            .get("method")
+            .and_then(|v| v.as_str())
+            .unwrap_or("postMessage")
+            .to_string();
+        let args: Vec<String> = parsed
+            .get("args")
+            .and_then(|v| v.as_array())
+            .map(|a| {
+                a.iter()
+                    .map(|v| match v.as_str() {
+                        Some(s) => s.to_string(),
+                        None => v.to_string(),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        println!(
+            "apknative-live: [bridge] {iface}.{method} <- {}",
+            truncate(&args.join(" "), 240)
+        );
+        let handled = rt.dispatch_js_bridge(&iface, &method, &args);
+        println!(
+            "apknative-live: [bridge] -> app {}",
+            if handled {
+                "handled"
+            } else {
+                "NOT handled (logged above)"
+            }
+        );
+        // Scripts the app evaluated while handling (inset adjustments,
+        // media commands) go straight back into the page.
+        if let Some((_, state)) = rt.primary_webview() {
+            if state.evaluated_scripts.len() > *forwarded_evals {
+                let fresh: Vec<String> = state.evaluated_scripts[*forwarded_evals..].to_vec();
+                *forwarded_evals = state.evaluated_scripts.len();
+                for script in fresh {
+                    println!("apknative-live: [evaluate] {}", truncate(&script, 160));
+                    let _ = cdp.evaluate(&script);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Launch `req`'s app in a real browser window and pump bridge traffic
+/// between the page and the interpreter until the window closes (or the
+/// scripted duration/evals finish). Returns the page title at exit.
+pub fn live(req: &LiveRequest, rt: &mut Runtime) -> Result<String, String> {
+    let browser = find_browser(req.browser.as_deref()).ok_or_else(|| {
+        "no browser found: install Chromium (`apt install chromium`, or \
+         `python3 -m playwright install --only-shell chromium`) or set \
+         APKNATIVE_BROWSER=/path/to/chrome"
+            .to_string()
+    })?;
+    if is_firefox(&browser) {
+        return Err(
+            "live mode needs Chromium (CDP bridge); Firefox only supports one-shot screenshots"
+                .into(),
+        );
+    }
+    let headless_shell = browser
+        .file_name()
+        .map(|n| n.to_string_lossy().contains("headless"))
+        .unwrap_or(false);
+    if !req.headless && headless_shell {
+        eprintln!(
+            "apknative-live: warning: {} is a headless-only shell; the session will run without a visible window",
+            browser.display()
+        );
+    }
+    let _ = std::fs::create_dir_all(&req.profile_dir);
+    let mut cmd = Command::new(&browser);
+    if req.headless {
+        cmd.arg(if headless_shell {
+            "--headless"
+        } else {
+            "--headless=new"
+        });
+    }
+    cmd.arg("--remote-debugging-port=0")
+        .arg("--no-sandbox")
+        .arg("--disable-gpu")
+        .arg("--disable-dev-shm-usage")
+        .arg("--hide-scrollbars")
+        .arg("--mute-audio")
+        .arg("--no-first-run")
+        .arg("--no-default-browser-check")
+        .arg("--disable-infobars")
+        .arg(format!("--window-size={},{}", req.width, req.height))
+        .arg(format!("--user-data-dir={}", req.profile_dir.display()))
+        .arg("about:blank")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    let mut child: Child = cmd
+        .spawn()
+        .map_err(|e| format!("failed to launch {}: {e}", browser.display()))?;
+    let result = live_inner(&mut child, req, rt);
+    let _ = child.kill();
+    let _ = child.wait();
+    result
+}
+
+fn live_inner(child: &mut Child, req: &LiveRequest, rt: &mut Runtime) -> Result<String, String> {
+    let port = wait_devtools_port(child)?;
+    let page_ws = page_ws_url(port)?;
+    let (ws, _resp) =
+        tungstenite::connect(&page_ws).map_err(|e| format!("CDP connect to {page_ws}: {e}"))?;
+    if let tungstenite::stream::MaybeTlsStream::Plain(stream) = ws.get_ref() {
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+    }
+    let mut cdp = LiveCdp {
+        ws,
+        next_id: 0,
+        bindings: VecDeque::new(),
+    };
+    cdp.call("Page.enable", json!({}))?;
+    cdp.call("Runtime.enable", json!({}))?;
+    // The binding must exist before any document-start script runs.
+    cdp.call("Runtime.addBinding", json!({ "name": "__apknativeBridge" }))?;
+    if req.headless {
+        // Scripted/demo runs keep the phone viewport; a headed window uses
+        // its real size (the launch --window-size already sized it).
+        cdp.call(
+            "Emulation.setDeviceMetricsOverride",
+            json!({
+                "width": req.width,
+                "height": req.height,
+                "deviceScaleFactor": 1,
+                "mobile": req.width < 600,
+                "screenWidth": req.width,
+                "screenHeight": req.height,
+            }),
+        )?;
+    }
+    if let Some(ua) = &req.user_agent {
+        if !ua.is_empty() {
+            cdp.call("Emulation.setUserAgentOverride", json!({ "userAgent": ua }))?;
+        }
+    }
+    cdp.call(
+        "Page.addScriptToEvaluateOnNewDocument",
+        json!({ "source": live_bridge_stub(&req.js_interfaces) }),
+    )?;
+    for script in &req.scripts {
+        if !script.trim().is_empty() {
+            cdp.call(
+                "Page.addScriptToEvaluateOnNewDocument",
+                json!({ "source": script }),
+            )?;
+        }
+    }
+    // Reuse the screenshot target logic (url or loadData HTML).
+    let fake_out = Path::new("live");
+    let target = target_url(
+        &CaptureRequest {
+            url: req.url.clone(),
+            html: req.html.clone(),
+            html_base_url: req.html_base_url.clone(),
+            user_agent: None,
+            width: req.width,
+            height: req.height,
+            settle_ms: 0,
+            timeout_ms: 0,
+            scripts: vec![],
+            js_interfaces: vec![],
+            browser: None,
+        },
+        fake_out,
+    )?;
+    let nav = cdp.call("Page.navigate", json!({ "url": target }))?;
+    if let Some(err) = nav.get("errorText").and_then(|v| v.as_str()) {
+        if !err.is_empty() {
+            return Err(format!("navigation failed: {err}"));
+        }
+    }
+    println!("apknative-live: page loading…");
+
+    // Wait for a real DOM (same readiness test as the screenshot path).
+    let mut forwarded_evals = rt
+        .primary_webview()
+        .map(|(_, s)| s.evaluated_scripts.len())
+        .unwrap_or(0);
+    let deadline = Instant::now() + Duration::from_millis(req.timeout_ms.max(1000));
+    let mut title = String::new();
+    loop {
+        let state = cdp.evaluate(
+            "({ready:document.readyState, \
+              root:(document.getElementById('root')?document.getElementById('root').childElementCount:-1), \
+              children:(document.body?document.body.childElementCount:-1), \
+              title:document.title||''})",
+        )?;
+        if let Some(t) = state.get("title").and_then(|v| v.as_str()) {
+            title = t.to_string();
+        }
+        let ready = state.get("ready").and_then(|v| v.as_str()) == Some("complete");
+        let rendered = state.get("root").and_then(|v| v.as_i64()).unwrap_or(-1) > 0
+            || state.get("children").and_then(|v| v.as_i64()).unwrap_or(-1) > 0;
+        drain_live_bindings(&mut cdp, rt, &mut forwarded_evals)?;
+        if ready && rendered {
+            break;
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
+        let _ = cdp.pump_for(Duration::from_millis(200));
+    }
+    // Flush anything the page queued before the binding existed.
+    let _ = cdp.evaluate("window.__apknativeFlush&&window.__apknativeFlush()");
+    drain_live_bindings(&mut cdp, rt, &mut forwarded_evals)?;
+    println!("apknative-live: ready — title: {title}");
+
+    // Scripted evals (demos/tests), then idle pumping until close/duration.
+    for js in &req.evals {
+        let value = cdp.evaluate(js);
+        match &value {
+            Ok(v) => println!("apknative-live: eval => {}", truncate(&v.to_string(), 300)),
+            Err(e) => println!("apknative-live: eval failed: {e}"),
+        }
+        drain_live_bindings(&mut cdp, rt, &mut forwarded_evals)?;
+        let _ = cdp.pump_for(Duration::from_millis(350));
+        drain_live_bindings(&mut cdp, rt, &mut forwarded_evals)?;
+    }
+
+    let end = req
+        .duration_ms
+        .map(|ms| Instant::now() + Duration::from_millis(ms));
+    loop {
+        if let Ok(Some(_)) = child.try_wait() {
+            println!("apknative-live: browser window closed");
+            break;
+        }
+        if let Some(end) = end {
+            if Instant::now() >= end {
+                println!("apknative-live: session duration reached");
+                break;
+            }
+        }
+        match cdp.pump_for(Duration::from_millis(200)) {
+            Ok(()) => {}
+            Err(e) => {
+                println!("apknative-live: browser connection ended ({e})");
+                break;
+            }
+        }
+        if let Err(e) = drain_live_bindings(&mut cdp, rt, &mut forwarded_evals) {
+            println!("apknative-live: bridge pump ended ({e})");
+            break;
+        }
+    }
+    if let Ok(t) = cdp.evaluate("document.title||''") {
+        if let Some(s) = t.as_str() {
+            if !s.is_empty() {
+                title = s.to_string();
+            }
+        }
+    }
+    Ok(title)
 }

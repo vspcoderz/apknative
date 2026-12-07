@@ -407,8 +407,8 @@ fn framework_superclass(desc: &str) -> Option<&'static str> {
 /// empty or null answer makes every feature look absent. The list includes
 /// the names and `:version`-suffixed forms the library checks for, plus the
 /// boundary method names themselves.
-fn webview_supported_features() -> &'static [&'static str] {
-    &[
+fn webview_supported_features(legacy_js_bridge: bool) -> Vec<&'static str> {
+    let all: &[&str] = &[
         "WEB_MESSAGE_LISTENER",
         "DOCUMENT_START_SCRIPT",
         "DOCUMENT_START_SCRIPT:1",
@@ -452,7 +452,19 @@ fn webview_supported_features() -> &'static [&'static str] {
         "getSupportedFeatures",
         "getStatics",
         "visualStateCallback",
-    ]
+    ];
+    if legacy_js_bridge {
+        // Report the web-message-listener feature absent so apps take their
+        // addJavascriptInterface fallback — the live session can then call
+        // the app's real bridge object. Document-start scripts still come
+        // through the boundary, which we inject ourselves.
+        all.iter()
+            .copied()
+            .filter(|f| !matches!(*f, "WEB_MESSAGE_LISTENER" | "addWebMessageListener"))
+            .collect()
+    } else {
+        all.to_vec()
+    }
 }
 
 pub struct Runtime {
@@ -590,6 +602,15 @@ pub struct Runtime {
     posted_runnables: VecDeque<u32>,
     /// The APK's package name from its manifest, for `getPackageName`.
     pub package_name: String,
+    /// The WebView a Chromium boundary interface was created for
+    /// (`createWebView(WebView)` precedes listener registration on it).
+    boundary_webview: u32,
+    /// Force the legacy JS-bridge path (`addJavascriptInterface`) in the
+    /// androidx.webkit feature checks, so a live session can dispatch page
+    /// messages into a real bridge object instead of a boundary handler.
+    pub force_legacy_js_bridge: bool,
+    /// Parsed `org.json` values by heap ref (JSONObject/JSONArray payloads).
+    json_values: HashMap<u32, JsonValue>,
     // Memoisation caches. Class/type/field resolution used to re-scan every
     // DEX table (with a fresh String allocation per comparison) on each
     // call; these turn the hot paths into one hash lookup. Contents are
@@ -598,6 +619,238 @@ pub struct Runtime {
     type_cache: RefCell<Vec<HashMap<String, TypeIdx>>>,
     field_cache: RefCell<Vec<HashMap<String, HashMap<String, Option<FieldIdx>>>>>,
     field_key_cache: RefCell<Vec<HashMap<FieldIdx, String>>>,
+}
+
+/// A parsed JSON value, for the `org.json` shim. Numbers keep their source
+/// token so `optString`/`toString` render them the way they were written.
+#[derive(Clone, Debug)]
+pub enum JsonValue {
+    Null,
+    Bool(bool),
+    Num(String),
+    Str(String),
+    Arr(Vec<JsonValue>),
+    Obj(Vec<(String, JsonValue)>),
+}
+
+impl JsonValue {
+    fn get(&self, key: &str) -> Option<&JsonValue> {
+        match self {
+            JsonValue::Obj(pairs) => pairs.iter().find(|(k, _)| k == key).map(|(_, v)| v),
+            _ => None,
+        }
+    }
+    fn as_display(&self) -> String {
+        match self {
+            JsonValue::Null => "null".into(),
+            JsonValue::Bool(b) => b.to_string(),
+            JsonValue::Num(n) => n.clone(),
+            JsonValue::Str(s) => s.clone(),
+            other => other.to_compact(),
+        }
+    }
+    fn to_compact(&self) -> String {
+        match self {
+            JsonValue::Null => "null".into(),
+            JsonValue::Bool(b) => b.to_string(),
+            JsonValue::Num(n) => n.clone(),
+            JsonValue::Str(s) => json_quote(s),
+            JsonValue::Arr(items) => format!(
+                "[{}]",
+                items
+                    .iter()
+                    .map(|v| v.to_compact())
+                    .collect::<Vec<_>>()
+                    .join(",")
+            ),
+            JsonValue::Obj(pairs) => format!(
+                "{{{}}}",
+                pairs
+                    .iter()
+                    .map(|(k, v)| format!("{}:{}", json_quote(k), v.to_compact()))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            ),
+        }
+    }
+}
+
+fn json_quote(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// Minimal JSON parser for the `org.json` shim (objects/arrays/strings/
+/// numbers/booleans/null, with `\uXXXX` escapes).
+fn parse_json(text: &str) -> Result<JsonValue, String> {
+    struct P {
+        chars: Vec<char>,
+        pos: usize,
+    }
+    impl P {
+        fn ws(&mut self) {
+            while self.pos < self.chars.len() && self.chars[self.pos].is_whitespace() {
+                self.pos += 1;
+            }
+        }
+        fn peek(&self) -> Option<char> {
+            self.chars.get(self.pos).copied()
+        }
+        fn value(&mut self) -> Result<JsonValue, String> {
+            self.ws();
+            match self.peek().ok_or("unexpected end of JSON")? {
+                '{' => {
+                    self.pos += 1;
+                    let mut pairs = Vec::new();
+                    self.ws();
+                    if self.peek() == Some('}') {
+                        self.pos += 1;
+                        return Ok(JsonValue::Obj(pairs));
+                    }
+                    loop {
+                        self.ws();
+                        let key = match self.value()? {
+                            JsonValue::Str(s) => s,
+                            _ => return Err("object key is not a string".into()),
+                        };
+                        self.ws();
+                        if self.peek() != Some(':') {
+                            return Err("expected ':' in object".into());
+                        }
+                        self.pos += 1;
+                        let v = self.value()?;
+                        pairs.push((key, v));
+                        self.ws();
+                        match self.peek() {
+                            Some(',') => self.pos += 1,
+                            Some('}') => {
+                                self.pos += 1;
+                                break;
+                            }
+                            _ => return Err("expected ',' or '}' in object".into()),
+                        }
+                    }
+                    Ok(JsonValue::Obj(pairs))
+                }
+                '[' => {
+                    self.pos += 1;
+                    let mut items = Vec::new();
+                    self.ws();
+                    if self.peek() == Some(']') {
+                        self.pos += 1;
+                        return Ok(JsonValue::Arr(items));
+                    }
+                    loop {
+                        items.push(self.value()?);
+                        self.ws();
+                        match self.peek() {
+                            Some(',') => self.pos += 1,
+                            Some(']') => {
+                                self.pos += 1;
+                                break;
+                            }
+                            _ => return Err("expected ',' or ']' in array".into()),
+                        }
+                    }
+                    Ok(JsonValue::Arr(items))
+                }
+                '"' => {
+                    self.pos += 1;
+                    let mut out = String::new();
+                    loop {
+                        let c = self.peek().ok_or("unterminated string")?;
+                        self.pos += 1;
+                        match c {
+                            '"' => break,
+                            '\\' => {
+                                let e = self.peek().ok_or("unterminated escape")?;
+                                self.pos += 1;
+                                match e {
+                                    '"' => out.push('"'),
+                                    '\\' => out.push('\\'),
+                                    '/' => out.push('/'),
+                                    'b' => out.push('\u{8}'),
+                                    'f' => out.push('\u{c}'),
+                                    'n' => out.push('\n'),
+                                    'r' => out.push('\r'),
+                                    't' => out.push('\t'),
+                                    'u' => {
+                                        let mut code = 0u32;
+                                        for _ in 0..4 {
+                                            let h = self.peek().ok_or("bad \\u escape")?;
+                                            self.pos += 1;
+                                            code = code * 16
+                                                + h.to_digit(16).ok_or("bad \\u escape")?;
+                                        }
+                                        out.push(char::from_u32(code).unwrap_or('\u{fffd}'));
+                                    }
+                                    other => return Err(format!("bad escape \\{other}")),
+                                }
+                            }
+                            c => out.push(c),
+                        }
+                    }
+                    Ok(JsonValue::Str(out))
+                }
+                't' | 'f' => {
+                    for (word, val) in [("true", true), ("false", false)] {
+                        let rest: String = self.chars[self.pos..].iter().collect();
+                        if rest.starts_with(word) {
+                            self.pos += word.len();
+                            return Ok(JsonValue::Bool(val));
+                        }
+                    }
+                    Err("bad literal".into())
+                }
+                'n' => {
+                    let rest: String = self.chars[self.pos..].iter().collect();
+                    if rest.starts_with("null") {
+                        self.pos += 4;
+                        Ok(JsonValue::Null)
+                    } else {
+                        Err("bad literal".into())
+                    }
+                }
+                _ => {
+                    let start = self.pos;
+                    while self.pos < self.chars.len()
+                        && matches!(self.chars[self.pos], '-'|'+'|'0'..='9'|'.'|'e'|'E')
+                    {
+                        self.pos += 1;
+                    }
+                    if start == self.pos {
+                        return Err("unexpected character in JSON".into());
+                    }
+                    Ok(JsonValue::Num(
+                        self.chars[start..self.pos].iter().collect(),
+                    ))
+                }
+            }
+        }
+    }
+    let mut p = P {
+        chars: text.chars().collect(),
+        pos: 0,
+    };
+    let v = p.value()?;
+    p.ws();
+    if p.pos != p.chars.len() {
+        return Err("trailing characters after JSON value".into());
+    }
+    Ok(v)
 }
 
 /// What an app asked one `WebView` to do, captured at the shim boundary.
@@ -622,6 +875,13 @@ pub struct WebViewState {
     /// Every other WebSettings setter we saw, name -> rendered argument.
     pub settings_fields: HashMap<String, String>,
     pub js_interfaces: Vec<String>,
+    /// JS-interface objects by name (`addJavascriptInterface(obj, name)`),
+    /// kept so a live browser session can call back into the app's own
+    /// bridge object (`postMessage` and friends) through the interpreter.
+    pub js_interface_objects: HashMap<String, u32>,
+    /// androidx.webkit web-message handlers by `window.<name>`, for the
+    /// modern path where no interface object is ever created.
+    pub web_message_handlers: HashMap<String, u32>,
     pub document_start_scripts: Vec<String>,
     pub evaluated_scripts: Vec<String>,
     pub background_color: Option<i32>,
@@ -673,6 +933,9 @@ impl Runtime {
             web_message_listeners: Vec::new(),
             posted_runnables: VecDeque::new(),
             package_name: String::new(),
+            boundary_webview: 0,
+            force_legacy_js_bridge: false,
+            json_values: HashMap::new(),
             class_cache: RefCell::new(HashMap::new()),
             type_cache: RefCell::new(Vec::new()),
             field_cache: RefCell::new(Vec::new()),
@@ -885,6 +1148,167 @@ impl Runtime {
             ],
             0,
         );
+    }
+
+    /// Drain runnables recorded from `Handler.post` (public for the live
+    /// session loop, which drives them between bridge messages).
+    pub fn drain_posted_runnables(&mut self) {
+        self.run_posted_runnables();
+    }
+
+    fn json_of(&self, r: u32) -> Option<JsonValue> {
+        self.json_values.get(&r).cloned()
+    }
+
+    fn value_to_json(&self, v: &Value, sig: &str) -> JsonValue {
+        match v {
+            Value::Int(i) => {
+                if sig.contains(",Z)") || sig.contains("(Z)") {
+                    JsonValue::Bool(*i != 0)
+                } else {
+                    JsonValue::Num(i.to_string())
+                }
+            }
+            Value::Long(l) => JsonValue::Num(l.to_string()),
+            Value::Float(f) => JsonValue::Num(f.to_string()),
+            Value::Double(d) => JsonValue::Num(d.to_string()),
+            Value::Ref(0) | Value::Void => JsonValue::Null,
+            Value::Ref(r) => {
+                if let Some(s) = self.string_text(v) {
+                    JsonValue::Str(s.to_string())
+                } else if let Some(j) = self.json_values.get(r) {
+                    j.clone()
+                } else {
+                    JsonValue::Str(self.describe(v))
+                }
+            }
+        }
+    }
+
+    fn json_to_value(&mut self, j: &JsonValue) -> Value {
+        match j {
+            JsonValue::Null => Value::Ref(0),
+            JsonValue::Bool(b) => Value::Int(i32::from(*b)),
+            JsonValue::Num(n) => match n.parse::<i64>() {
+                Ok(i) if i >= i32::MIN as i64 && i <= i32::MAX as i64 => Value::Int(i as i32),
+                _ => Value::Long(n.parse().unwrap_or(0)),
+            },
+            JsonValue::Str(s) => {
+                let r = self.new_string(s);
+                Value::Ref(r)
+            }
+            JsonValue::Obj(_) => {
+                let h = self.new_holder("Lorg/json/JSONObject;");
+                self.json_values.insert(h, j.clone());
+                Value::Ref(h)
+            }
+            JsonValue::Arr(_) => {
+                let h = self.new_holder("Lorg/json/JSONArray;");
+                self.json_values.insert(h, j.clone());
+                Value::Ref(h)
+            }
+        }
+    }
+
+    /// Deliver a page-originated JS bridge call into the app's own bridge
+    /// object — the receiving half of a live session. `method` is the
+    /// property the page invoked (`postMessage` for Wynk); each argument
+    /// arrives as the string the page passed (bridge methods are
+    /// String-based on Android). Returns whether app code ran. Posted
+    /// runnables drain afterwards, so a handler that reacts by calling
+    /// `WebView.evaluateJavascript` (e.g. Wynk's inset adjustment) has its
+    /// script recorded for the live loop to forward into the page.
+    pub fn dispatch_js_bridge(&mut self, iface: &str, method: &str, args: &[String]) -> bool {
+        let mut obj_ref = 0u32;
+        for s in self.webviews.values() {
+            if let Some(&o) = s.js_interface_objects.get(iface) {
+                obj_ref = o;
+                break;
+            }
+        }
+        if obj_ref == 0 {
+            // Modern path: try the web-message InvocationHandler with the
+            // (proxy, method, args) shape AndroidX expects. Best-effort —
+            // handlers that cast differently simply fail and are reported.
+            let mut handler = 0u32;
+            for s in self.webviews.values() {
+                if let Some(&h) = s.web_message_handlers.get(iface) {
+                    handler = h;
+                    break;
+                }
+            }
+            if handler == 0 {
+                eprintln!("apknative-live: no bridge object for JS interface {iface:?}");
+                return false;
+            }
+            let Some((dex, ci)) = self.obj(handler).map(|o| (o.dex, o.class_idx)) else {
+                return false;
+            };
+            let Some((d, enc, m)) = self.lookup(dex, ci, "invoke", None) else {
+                return false;
+            };
+            if enc.code_off == 0 {
+                return false;
+            }
+            let arr_t = self.type_index_for("Ljava/lang/Object;");
+            let mut elems = Vec::new();
+            for a in args {
+                let sr = self.new_string(a);
+                elems.push(Value::Ref(sr));
+            }
+            let arr = self.new_array(arr_t, elems.len());
+            self.heap[arr as usize].elems = Some(elems);
+            let r = self.exec_resolved(
+                d,
+                enc,
+                m,
+                vec![
+                    Value::Ref(handler),
+                    Value::Ref(0),
+                    Value::Ref(0),
+                    Value::Ref(arr),
+                ],
+                0,
+            );
+            self.run_posted_runnables();
+            return match r {
+                Ok(_) => true,
+                Err(t) => {
+                    eprintln!(
+                        "apknative-live: web-message handler {iface} failed: {}",
+                        self.trap_text(t)
+                    );
+                    false
+                }
+            };
+        }
+        let Some((dex, ci)) = self.obj(obj_ref).map(|o| (o.dex, o.class_idx)) else {
+            return false;
+        };
+        let Some((d, enc, m)) = self.lookup(dex, ci, method, None) else {
+            eprintln!("apknative-live: bridge {iface} has no method {method}");
+            return false;
+        };
+        if enc.code_off == 0 {
+            return false;
+        }
+        let mut call_args = vec![Value::Ref(obj_ref)];
+        for a in args {
+            let sr = self.new_string(a);
+            call_args.push(Value::Ref(sr));
+        }
+        let r = self.exec_resolved(d, enc, m, call_args, 0);
+        self.run_posted_runnables();
+        match r {
+            Ok(_) => true,
+            Err(t) => {
+                eprintln!(
+                    "apknative-live: JS bridge {iface}.{method} failed: {}",
+                    self.trap_text(t)
+                );
+                false
+            }
+        }
     }
 
     /// Run runnables recorded from `Handler.post` (bounded, errors ignored).
@@ -1305,6 +1729,16 @@ impl Runtime {
         let r = self.new_holder("Lkotlin/Unit;");
         self.services.insert("__unit".into(), r);
         r
+    }
+
+    /// The one thread, created on first use and stable thereafter.
+    /// `Thread.currentThread()`, `Looper.getThread()` and Compose's
+    /// snapshot-owner checks must all see this same object.
+    fn main_thread(&mut self) -> u32 {
+        if self.thread == 0 {
+            self.thread = self.new_holder("Ljava/lang/Thread;");
+        }
+        self.thread
     }
 
     /// A named dispatcher, stable per process.
@@ -2604,21 +3038,80 @@ pub fn has_class(&self, name: &str) -> bool {
                     next = (pc as i32 + off) as usize;
                 }
                 0x2b => {
-                    // packed-switch: keys are a dense run, so find the slot.
+                    // packed-switch: [ident][size][first_key i32][targets...]
+                    // — keys are first_key..first_key+size, targets are
+                    // signed offsets from this instruction.
                     let q = Self::switch_payload(insns, pc)
                         .ok_or("packed-switch payload not found")?;
-                    let size = insns.get(q + 1).copied().unwrap_or(0) as usize;
-                    let keys = q + 2;
-                    let val = reg!(aa).as_int() as u32;
-                    for i in 0..size {
-                        let Some(lo) = insns.get(keys + i * 2) else { break };
-                        let hi = insns.get(keys + i * 2 + 1).copied().unwrap_or(0);
-                        let k = *lo as u32 | ((hi as u32) << 16);
-                        if k == val {
-                            let t = keys + size * 2 + i * 2;
-                            let Some(off) = insns.get(t) else { break };
-                            next = (pc as i32 + *off as i16 as i32) as usize;
-                            break;
+                    let size = insns.get(q + 1).copied().unwrap_or(0) as u32;
+                    let rd32 = |at: usize| -> i32 {
+                        let lo = insns.get(at).copied().unwrap_or(0) as u32;
+                        let hi = insns.get(at + 1).copied().unwrap_or(0) as u32;
+                        (lo | (hi << 16)) as i32
+                    };
+                    let first_key = rd32(q + 2) as u32;
+                    let idx = (reg!(aa).as_int() as u32).wrapping_sub(first_key);
+                    if idx < size {
+                        let off = rd32(q + 4 + idx as usize * 2);
+                        next = (pc as i32 + off) as usize;
+                    }
+                }
+                0x26 => {
+                    // fill-array-data vAA, +offset (31t): payload is
+                    // [ident 0x0300][elem_width u16][size u32][data...].
+                    let off = (insns[pc + 1] as u32 | ((insns[pc + 2] as u32) << 16)) as i32;
+                    let q = (pc as i32 + off) as usize;
+                    let width = insns.get(q + 1).copied().unwrap_or(0) as usize;
+                    let size = (insns.get(q + 2).copied().unwrap_or(0) as u32
+                        | ((insns.get(q + 3).copied().unwrap_or(0) as u32) << 16))
+                        as usize;
+                    let arr_ref = reg!(aa).as_ref();
+                    let elem_desc = self
+                        .obj(arr_ref)
+                        .map(|o| self.dexes[o.dex].type_name(o.class_idx).to_string())
+                        .unwrap_or_default();
+                    if width > 0 && insns.get(q).copied() == Some(0x0300) && arr_ref != 0 {
+                        // Rebuild the payload bytes from code units.
+                        let mut bytes: Vec<u8> = Vec::with_capacity(size * width);
+                        let mut u = q + 4;
+                        while bytes.len() < size * width {
+                            let Some(unit) = insns.get(u) else { break };
+                            bytes.extend_from_slice(&unit.to_le_bytes());
+                            u += 1;
+                        }
+                        if let Some(o) = self.heap.get_mut(arr_ref as usize) {
+                            if let Some(elems) = o.elems.as_mut() {
+                                for i in 0..size.min(elems.len()) {
+                                    let at = i * width;
+                                    if at + width > bytes.len() {
+                                        break;
+                                    }
+                                    let b = &bytes[at..at + width];
+                                    elems[i] = match (width, elem_desc.as_str()) {
+                                        (1, _) => Value::Int(b[0] as i8 as i32),
+                                        (2, _) => Value::Int(
+                                            (u16::from_le_bytes([b[0], b[1]]) as i16) as i32,
+                                        ),
+                                        (4, "[F") => {
+                                            Value::Float(f32::from_bits(u32::from_le_bytes([
+                                                b[0], b[1], b[2], b[3],
+                                            ])))
+                                        }
+                                        (4, _) => Value::Int(
+                                            u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as i32,
+                                        ),
+                                        (8, "[D") => Value::Double(f64::from_bits(
+                                            u64::from_le_bytes([
+                                                b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+                                            ]),
+                                        )),
+                                        (8, _) => Value::Long(i64::from_le_bytes([
+                                            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+                                        ])),
+                                        _ => elems[i].clone(),
+                                    };
+                                }
+                            }
                         }
                     }
                 }
@@ -2837,7 +3330,9 @@ fn switch_payload(insns: &[u16], pc: usize) -> Option<usize> {
     // relative to this instruction. Payloads carry ident 0x0100 (packed) or
     // 0x0200 (sparse). Walking backwards for a non-zero word lands on an
     // unrelated instruction whenever sizes run past the code end.
-    let off = *insns.get(pc + 1)? as i16 as i32;
+    let lo = *insns.get(pc + 1)? as u32;
+    let hi = *insns.get(pc + 2)? as u32;
+    let off = (lo | (hi << 16)) as i32;
     let q = pc as i32 + off;
     if q < 0 || q as usize >= insns.len() {
         return None;
@@ -2997,6 +3492,69 @@ fn arith(&self, op: u8, x: Value, y: Value, is_long: bool) -> Value {
             }
             ("androidx/lifecycle/Lifecycle", "getCurrentState") => {
                 Value::Ref(self.new_holder("Landroidx/lifecycle/Lifecycle$State;"))
+            }
+            // Obfuscated library Activities (AppCompatActivity & friends
+            // renamed to e.g. d/l): a super.onX call whose receiver is the
+            // launched Activity itself and whose defining class is outside
+            // the app's own package is framework plumbing (delegate +
+            // FragmentManager install, sub-decor themes) we cannot satisfy
+            // without a window. The app's own onCreate still runs: it is
+            // entered via exec_resolved from run_activity, bypassing this
+            // dispatch, and an app-defined intermediate Activity (same
+            // package) is not intercepted either.
+            _ if matches!(
+                name,
+                "onStart"
+                    | "onResume"
+                    | "onPause"
+                    | "onStop"
+                    | "onDestroy"
+                    | "onSaveInstanceState"
+                    | "onRestoreInstanceState"
+                    | "onPostCreate"
+                    | "onPostResume"
+            ) && self.activity != 0
+                && args.first().map(|v| v.as_ref()) == Some(self.activity)
+                && {
+                    let own = self
+                        .obj(self.activity)
+                        .map(|o| self.dexes[o.dex].class_name(o.class_idx).to_string())
+                        .unwrap_or_default();
+                    !own.is_empty()
+                        && class != own
+                        && !class.starts_with(&format!(
+                            "{}/",
+                            own.rsplit_once('/').map(|(p, _)| p).unwrap_or("")
+                        ))
+                } =>
+            {
+                Value::Void
+            }
+            // findViewById on the launched Activity: AppCompat's override
+            // installs its delegate (and sub-decor) just to look a view up.
+            // There are no inflated views in this runtime; a modelled View
+            // keeps the caller's code moving.
+            _ if name == "findViewById"
+                && self.activity != 0
+                && args.first().map(|v| v.as_ref()) == Some(self.activity) =>
+            {
+                Value::Ref(self.new_holder("Landroid/view/View;"))
+            }
+            // setContentView on the launched Activity: there is no window
+            // to attach the decor to, and AppCompat's delegate installs its
+            // sub-decor (theme checks, layout inflation) from here. Record
+            // the content view and move on — the app's own onCreate
+            // continues after this call either way.
+            _ if name == "setContentView"
+                && self.activity != 0
+                && args.first().map(|v| v.as_ref()) == Some(self.activity) =>
+            {
+                if let Some(view) = args.get(1).cloned() {
+                    if let Some(o) = self.heap.get_mut(self.activity as usize) {
+                        o.fields.insert("activity:contentView".into(), view);
+                    }
+                }
+                Value::Void
             }
             // The Activity lifecycle itself. Fragment/ViewModel setup needs a
             // real FragmentManager and windowing, so the lifecycle callbacks
@@ -3177,7 +3735,7 @@ fn arith(&self, op: u8, x: Value, y: Value, is_long: bool) -> Value {
                     .unwrap_or("")
                     .to_string();
                 Value::Int(i32::from(
-                    webview_supported_features().contains(&fname.as_str()),
+                    webview_supported_features(self.force_legacy_js_bridge).iter().any(|f| *f == fname.as_str()),
                 ))
             }
             // android.content.Context. These have no real answer without a
@@ -3735,6 +4293,32 @@ fn arith(&self, op: u8, x: Value, y: Value, is_long: bool) -> Value {
             self.exec(dex_id, mid, args, depth + 1)
         };
         self.cur = saved;
+        // AppCompatDelegate's theme-feature validation throws when the
+        // modelled theme doesn't carry windowActionBar & friends — values
+        // that live in resources.arsc, which we don't parse. The rest of
+        // AppCompat works fine without a decor view, so treat those two
+        // exact complaints as "checked, and fine" instead of aborting the
+        // Activity's onCreate (which also skips FragmentManager attach).
+        if let Err(Trap::Throw(ref e)) = result {
+            let txt = self.exception_text(e);
+            if txt.contains("Theme.AppCompat theme")
+                || txt.contains("AppCompat does not support the current theme features")
+            {
+                eprintln!("apknative: (modelled theme) ignoring AppCompat check: {txt}");
+                let ret = self.dexes[dex_id]
+                    .proto(self.dexes[dex_id].methods[mid as usize].proto)
+                    .map(|pr| self.dexes[dex_id].type_name(pr.ret).to_string())
+                    .unwrap_or_else(|| "V".into());
+                return Ok(match ret.as_str() {
+                    "Z" | "B" | "C" | "S" | "I" => Value::Int(0),
+                    "J" => Value::Long(0),
+                    "F" => Value::Float(0.0),
+                    "D" => Value::Double(0.0),
+                    "V" => Value::Void,
+                    _ => Value::Ref(0),
+                });
+            }
+        }
         result
     }
 
@@ -3826,6 +4410,34 @@ fn arith(&self, op: u8, x: Value, y: Value, is_long: bool) -> Value {
     }
 
     /// A `java.io.File` for `path`: a holder carrying the path string.
+    /// A modelled TypedArray with `len` present attributes. Values are
+    /// not modelled (they live in resources.arsc), so getters answer with
+    /// presence-consistent defaults: booleans true, numbers zero.
+    fn new_typed_array(&mut self, len: usize) -> u32 {
+        let h = self.new_holder("Landroid/content/res/TypedArray;");
+        if let Some(o) = self.heap.get_mut(h as usize) {
+            o.fields.insert("ta:len".into(), Value::Int(len as i32));
+            o.elems = Some(vec![Value::Int(0); len]);
+        }
+        h
+    }
+
+    /// Length of the first int[]-shaped argument after the receiver.
+    fn styleable_len(&self, args: &[Value]) -> usize {
+        for a in args.iter().skip(1) {
+            if let Value::Ref(r) = a {
+                if let Some(o) = self.heap.get(*r as usize) {
+                    if let Some(elems) = &o.elems {
+                        if elems.iter().all(|v| matches!(v, Value::Int(_))) {
+                            return elems.len();
+                        }
+                    }
+                }
+            }
+        }
+        0
+    }
+
     fn new_file(&mut self, path: &str) -> u32 {
         let r = self.new_holder("Ljava/io/File;");
         let s = self.new_string(path);
@@ -4385,6 +4997,15 @@ fn obj(&self, r: u32) -> Option<&Object> {
         // ---- Android surface: storage and the WebView shell --------------
         if cdot == "android.content.Context" {
             match name.as_str() {
+                "getSharedPreferences" => {
+                    let n = args
+                        .get(1)
+                        .and_then(|v| self.string_text(v))
+                        .unwrap_or("default")
+                        .to_string();
+                    let p = self.service(&format!("Landroid/content/SharedPreferences;#name={n}"));
+                    return Ok(p);
+                }
                 "getFilesDir" => {
                     let p = self.data_dir.to_string_lossy().to_string();
                     let f = self.new_file(&p);
@@ -4394,6 +5015,15 @@ fn obj(&self, r: u32) -> Option<&Object> {
                     let p = self.data_dir.join("cache").to_string_lossy().to_string();
                     let f = self.new_file(&p);
                     return Ok(Value::Ref(f));
+                }
+                "obtainStyledAttributes" => {
+                    let len = self.styleable_len(&args);
+                    let h = self.new_typed_array(len);
+                    return Ok(Value::Ref(h));
+                }
+                "getString" | "getText" => {
+                    let st = self.new_string("");
+                    return Ok(Value::Ref(st));
                 }
                 "getAssets" => {
                     let a = self.new_holder("Landroid/content/res/AssetManager;");
@@ -4569,6 +5199,9 @@ fn obj(&self, r: u32) -> Option<&Object> {
         }
         // Handler.post records the Runnable for an explicit page simulation
         // instead of running it inline (see posted_runnables).
+        if cdot == "android.os.Handler" && name == "getLooper" {
+            return Ok(self.service("Landroid/os/Looper;"));
+        }
         if cdot == "android.os.Handler" && (name == "post" || name == "postDelayed") {
             if let Some(r) = args.get(1).map(|v| v.as_ref()) {
                 if r != 0 {
@@ -4690,11 +5323,17 @@ fn obj(&self, r: u32) -> Option<&Object> {
                         .get(2)
                         .and_then(|v| self.string_text(v))
                         .map(str::to_string);
+                    // Keep the bridge object itself: a live session calls
+                    // its methods when the page calls window.<name>.<method>.
+                    let bridge_obj = args.get(1).map(|v| v.as_ref()).unwrap_or(0);
                     if let Some(iname) = iname {
                         if recv != 0 {
                             let st = self.webviews.entry(recv).or_default();
                             if !st.js_interfaces.contains(&iname) {
-                                st.js_interfaces.push(iname);
+                                st.js_interfaces.push(iname.clone());
+                            }
+                            if bridge_obj != 0 {
+                                st.js_interface_objects.insert(iname, bridge_obj);
                             }
                         }
                     }
@@ -4878,7 +5517,7 @@ fn obj(&self, r: u32) -> Option<&Object> {
                 // web-message listeners and document-start scripts, plus the
                 // metadata Chromium publishes in the same list -- are
                 // genuinely supported here.
-                let feats = webview_supported_features();
+                let feats = webview_supported_features(self.force_legacy_js_bridge);
                 let t = self.type_index_for("Ljava/lang/String;");
                 let a = self.new_array(t, feats.len());
                 let mut elems = Vec::with_capacity(feats.len());
@@ -4910,12 +5549,34 @@ fn obj(&self, r: u32) -> Option<&Object> {
                     if let Some(n) = args.get(1).and_then(|v| self.string_text(v)) {
                         let n = n.to_string();
                         if !self.web_message_listeners.contains(&n) {
-                            self.web_message_listeners.push(n);
+                            self.web_message_listeners.push(n.clone());
+                        }
+                        // Remember the handler (arg 3: name, origins, handler)
+                        // under the primary WebView capture, for live dispatch.
+                        let handler = args.get(3).map(|v| v.as_ref()).unwrap_or(0);
+                        let owner = if self.boundary_webview != 0 {
+                            self.boundary_webview
+                        } else {
+                            self.last_webview
+                        };
+                        if handler != 0 && owner != 0 {
+                            let w = owner;
+                            self.webviews
+                                .entry(w)
+                                .or_default()
+                                .web_message_handlers
+                                .insert(n, handler);
                         }
                     }
                     return Ok(Value::Void);
                 }
                 "createWebView" => {
+                    // Instance call on the boundary: args[1] is the WebView.
+                    if let Some(w) = args.get(1).map(|v| v.as_ref()) {
+                        if w != 0 {
+                            self.boundary_webview = w;
+                        }
+                    }
                     let h = self
                         .new_holder("Lorg/chromium/support_lib_boundary/WebViewProviderBoundaryInterface;");
                     return Ok(Value::Ref(h));
@@ -4928,6 +5589,731 @@ fn obj(&self, r: u32) -> Option<&Object> {
             // decision the app made through the previous one.
             let c = self.service("Landroid/webkit/CookieManager;");
             return Ok(c);
+        }
+        // ---- generic app surface (any-APK robustness) ---------------------
+        // SharedPreferences: one in-memory store per name, process-wide. The
+        // Editor is the same object — writes apply immediately, which is
+        // observationally identical for commit()/apply() readers.
+        if cdot == "android.content.SharedPreferences"
+            || cdot == "android.content.SharedPreferences$Editor"
+        {
+            let recv = args.first().map(|v| v.as_ref()).unwrap_or(0);
+            let key_of = |a: Option<&Value>| -> String {
+                a.and_then(|v| self.string_text(v))
+                    .unwrap_or("")
+                    .to_string()
+            };
+            match name.as_str() {
+                "getString" => {
+                    let k = format!("prefs:{}", key_of(args.get(1)));
+                    let v = self
+                        .heap
+                        .get(recv as usize)
+                        .and_then(|o| o.fields.get(&k))
+                        .cloned()
+                        .or_else(|| args.get(2).cloned());
+                    return Ok(v.unwrap_or(Value::Ref(0)));
+                }
+                "getInt" | "getLong" | "getFloat" | "getBoolean" => {
+                    let k = format!("prefs:{}", key_of(args.get(1)));
+                    let stored = self
+                        .heap
+                        .get(recv as usize)
+                        .and_then(|o| o.fields.get(&k))
+                        .cloned();
+                    let fb = args.get(2).cloned().unwrap_or(Value::Void);
+                    let v = stored.unwrap_or(fb);
+                    return Ok(match name.as_str() {
+                        "getLong" => Value::Long(v.as_long()),
+                        "getFloat" => Value::Float(v.as_f32()),
+                        "getBoolean" => Value::Int(i32::from(v.as_int() != 0)),
+                        _ => Value::Int(v.as_int()),
+                    });
+                }
+                "contains" => {
+                    let k = format!("prefs:{}", key_of(args.get(1)));
+                    let hit = self
+                        .heap
+                        .get(recv as usize)
+                        .map(|o| o.fields.contains_key(&k))
+                        .unwrap_or(false);
+                    return Ok(Value::Int(i32::from(hit)));
+                }
+                "getAll" => {
+                    let pairs: Vec<(String, Value)> = self
+                        .heap
+                        .get(recv as usize)
+                        .map(|o| {
+                            o.fields
+                                .iter()
+                                .filter_map(|(k, v)| {
+                                    k.strip_prefix("prefs:").map(|s| (s.to_string(), v.clone()))
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let map = self.new_holder("Ljava/util/HashMap;");
+                    let mut elems = Vec::with_capacity(pairs.len() * 2);
+                    for (k, v) in pairs {
+                        let kr = self.new_string(&k);
+                        elems.push(Value::Ref(kr));
+                        elems.push(v);
+                    }
+                    self.heap[map as usize].elems = Some(elems);
+                    return Ok(Value::Ref(map));
+                }
+                "putString" | "putInt" | "putLong" | "putFloat" | "putBoolean"
+                | "putStringSet" => {
+                    let k = format!("prefs:{}", key_of(args.get(1)));
+                    let val = args.get(2).cloned().unwrap_or(Value::Ref(0));
+                    if let Some(o) = self.heap.get_mut(recv as usize) {
+                        if val.as_ref() == 0 && matches!(val, Value::Ref(0)) {
+                            o.fields.remove(&k);
+                        } else {
+                            o.fields.insert(k, val);
+                        }
+                    }
+                    return Ok(Value::Ref(recv));
+                }
+                "remove" => {
+                    let k = format!("prefs:{}", key_of(args.get(1)));
+                    if let Some(o) = self.heap.get_mut(recv as usize) {
+                        o.fields.remove(&k);
+                    }
+                    return Ok(Value::Ref(recv));
+                }
+                "clear" => {
+                    if let Some(o) = self.heap.get_mut(recv as usize) {
+                        o.fields.retain(|k, _| !k.starts_with("prefs:"));
+                    }
+                    return Ok(Value::Ref(recv));
+                }
+                "commit" => return Ok(Value::Int(1)),
+                "apply" => return Ok(Value::Void),
+                _ => {}
+            }
+        }
+        // Intent + activity navigation: extras modelled on the object,
+        // startActivity reported and dropped (no activity manager here).
+        if cdot == "android.app.Activity" && name == "getIntent" {
+            return Ok(self.service("Landroid/content/Intent;"));
+        }
+        if (cdot == "android.app.Activity" || cdot == "android.content.Context")
+            && (name == "startActivity" || name == "startActivityForResult")
+        {
+            let mut target = String::new();
+            if let Some(intent) = args.get(1).map(|v| v.as_ref()) {
+                if intent != 0 {
+                    if let Some(o) = self.heap.get(intent as usize) {
+                        for key in ["intent:component", "intent:action", "intent:data"] {
+                            if let Some(v) = o.fields.get(key) {
+                                target = self.describe(v);
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            println!(
+                "apknative: {name}({target}) — no activity manager in this runtime; continuing"
+            );
+            return Ok(Value::Void);
+        }
+        if cdot == "android.content.Intent" {
+            let recv = args.first().map(|v| v.as_ref()).unwrap_or(0);
+            let key_of = |a: Option<&Value>| -> String {
+                a.and_then(|v| self.string_text(v))
+                    .unwrap_or("")
+                    .to_string()
+            };
+            match name.as_str() {
+                "putExtra" => {
+                    let k = format!("intent-extra:{}", key_of(args.get(1)));
+                    if let (Some(o), Some(v)) =
+                        (self.heap.get_mut(recv as usize), args.get(2).cloned())
+                    {
+                        o.fields.insert(k, v);
+                    }
+                    return Ok(Value::Ref(recv));
+                }
+                "getStringExtra" => {
+                    let k = format!("intent-extra:{}", key_of(args.get(1)));
+                    let v = self
+                        .heap
+                        .get(recv as usize)
+                        .and_then(|o| o.fields.get(&k))
+                        .cloned()
+                        .unwrap_or(Value::Ref(0));
+                    return Ok(v);
+                }
+                "getIntExtra" | "getLongExtra" | "getFloatExtra" | "getDoubleExtra"
+                | "getBooleanExtra" => {
+                    let k = format!("intent-extra:{}", key_of(args.get(1)));
+                    let stored = self
+                        .heap
+                        .get(recv as usize)
+                        .and_then(|o| o.fields.get(&k))
+                        .cloned();
+                    let fb = args.get(2).cloned().unwrap_or(Value::Void);
+                    let v = stored.unwrap_or(fb);
+                    return Ok(match name.as_str() {
+                        "getLongExtra" => Value::Long(v.as_long()),
+                        "getFloatExtra" => Value::Float(v.as_f32()),
+                        "getDoubleExtra" => Value::Double(v.as_f64()),
+                        "getBooleanExtra" => Value::Int(i32::from(v.as_int() != 0)),
+                        _ => Value::Int(v.as_int()),
+                    });
+                }
+                "hasExtra" => {
+                    let k = format!("intent-extra:{}", key_of(args.get(1)));
+                    let hit = self
+                        .heap
+                        .get(recv as usize)
+                        .map(|o| o.fields.contains_key(&k))
+                        .unwrap_or(false);
+                    return Ok(Value::Int(i32::from(hit)));
+                }
+                "getAction" => {
+                    let v = self
+                        .heap
+                        .get(recv as usize)
+                        .and_then(|o| o.fields.get("intent:action"))
+                        .cloned()
+                        .unwrap_or(Value::Ref(0));
+                    return Ok(v);
+                }
+                "setAction" => {
+                    if let Some(o) = self.heap.get_mut(recv as usize) {
+                        if let Some(v) = args.get(1).cloned() {
+                            o.fields.insert("intent:action".into(), v);
+                        }
+                    }
+                    return Ok(Value::Ref(recv));
+                }
+                "setData" | "setDataAndType" => {
+                    if let Some(o) = self.heap.get_mut(recv as usize) {
+                        if let Some(v) = args.get(1).cloned() {
+                            o.fields.insert("intent:data".into(), v);
+                        }
+                    }
+                    return Ok(Value::Ref(recv));
+                }
+                "getData" => {
+                    let v = self
+                        .heap
+                        .get(recv as usize)
+                        .and_then(|o| o.fields.get("intent:data"))
+                        .cloned()
+                        .unwrap_or(Value::Ref(0));
+                    return Ok(v);
+                }
+                "getDataString" => {
+                    let v = self
+                        .heap
+                        .get(recv as usize)
+                        .and_then(|o| o.fields.get("intent:data"))
+                        .cloned()
+                        .unwrap_or(Value::Ref(0));
+                    return Ok(v);
+                }
+                "setClassName" | "setComponent" | "setClass" => {
+                    let comp = args
+                        .iter()
+                        .rev()
+                        .find_map(|v| self.string_text(v).map(str::to_string));
+                    if let Some(c) = comp {
+                        let r = self.new_string(&c);
+                        if let Some(o) = self.heap.get_mut(recv as usize) {
+                            o.fields.insert("intent:component".into(), Value::Ref(r));
+                        }
+                    }
+                    return Ok(Value::Ref(recv));
+                }
+                "addFlags" | "setFlags" => return Ok(Value::Ref(recv)),
+                _ => {}
+            }
+        }
+        // Toast: surface the text on stdout instead of a window.
+        if cdot == "android.widget.Toast" {
+            match name.as_str() {
+                "makeText" => {
+                    let text = args
+                        .get(1)
+                        .and_then(|v| self.string_text(v))
+                        .map(str::to_string)
+                        .unwrap_or_default();
+                    let h = self.new_holder("Landroid/widget/Toast;");
+                    let s = self.new_string(&text);
+                    self.heap[h as usize]
+                        .fields
+                        .insert("toast:text".into(), Value::Ref(s));
+                    return Ok(Value::Ref(h));
+                }
+                "show" => {
+                    let recv = args.first().map(|v| v.as_ref()).unwrap_or(0);
+                    let text = self
+                        .heap
+                        .get(recv as usize)
+                        .and_then(|o| o.fields.get("toast:text"))
+                        .and_then(|v| self.string_text(v))
+                        .unwrap_or("")
+                        .to_string();
+                    println!("toast: {text}");
+                    return Ok(Value::Void);
+                }
+                "setText" => {
+                    let recv = args.first().map(|v| v.as_ref()).unwrap_or(0);
+                    if let Some(o) = self.heap.get_mut(recv as usize) {
+                        if let Some(v) = args.get(1).cloned() {
+                            o.fields.insert("toast:text".into(), v);
+                        }
+                    }
+                    return Ok(Value::Void);
+                }
+                _ => {}
+            }
+        }
+        if cdot == "android.content.res.TypedArray" {
+            let recv = args.first().map(|v| v.as_ref()).unwrap_or(0);
+            let len = self
+                .heap
+                .get(recv as usize)
+                .and_then(|o| o.fields.get("ta:len"))
+                .map(|v| v.as_int())
+                .unwrap_or(0);
+            let idx = args.get(1).map(|v| v.as_int()).unwrap_or(0);
+            let present = idx >= 0 && idx < len;
+            match name.as_str() {
+                "hasValue" => return Ok(Value::Int(i32::from(present))),
+                "getIndexCount" => return Ok(Value::Int(len)),
+                "getIndex" => {
+                    return Ok(Value::Int(if present { idx } else { -1 }))
+                }
+                // Values live in resources.arsc, which we don't parse yet;
+                // answering with the caller's own default keeps theme
+                // feature combos (windowActionBar && !windowNoTitle)
+                // consistent instead of all-true (which AppCompat rejects).
+                "getBoolean" => {
+                    let fb = args.get(2).map(|v| v.as_int()).unwrap_or(0);
+                    return Ok(Value::Int(fb));
+                }
+                "getInt" | "getInteger" | "getColor" | "getResourceId"
+                | "getDimensionPixelSize" | "getDimensionPixelOffset" => {
+                    let fb = args.get(2).cloned().unwrap_or(Value::Int(0));
+                    return Ok(if present && name == "getColor" {
+                        Value::Int(-16_777_216)
+                    } else if present {
+                        Value::Int(0)
+                    } else {
+                        fb
+                    });
+                }
+                "getFloat" | "getDimension" => {
+                    let fb = args.get(2).cloned().unwrap_or(Value::Float(0.0));
+                    return Ok(if present { Value::Float(0.0) } else { fb });
+                }
+                "getString" | "getText" => {
+                    let st = self.new_string("");
+                    return Ok(Value::Ref(st));
+                }
+                "getDrawable" => {
+                    let h = self.new_holder("Landroid/graphics/drawable/Drawable;");
+                    return Ok(Value::Ref(h));
+                }
+                "getColorStateList" => {
+                    let h = self.new_holder("Landroid/content/res/ColorStateList;");
+                    return Ok(Value::Ref(h));
+                }
+                "recycle" => return Ok(Value::Void),
+                _ => {}
+            }
+        }
+        // Resources: modelled empty/zero answers keep formatting code alive
+        // (an empty string is wrong-but-harmless; a null crashed apps).
+        if cdot == "android.content.res.Resources" {
+            match name.as_str() {
+                "getString" | "getText" | "getQuantityString" | "getResourceName"
+                | "getResourceEntryName" | "getResourceTypeName" => {
+                    let s = self.new_string("");
+                    return Ok(Value::Ref(s));
+                }
+                "getStringArray" => {
+                    let t = self.type_index_for("Ljava/lang/String;");
+                    let a = self.new_array(t, 0);
+                    return Ok(Value::Ref(a));
+                }
+                "getIntArray" => {
+                    let t = self.type_index_for("[I");
+                    let a = self.new_array(t, 0);
+                    return Ok(Value::Ref(a));
+                }
+                "obtainStyledAttributes" => {
+                    let len = self.styleable_len(&args);
+                    let h = self.new_typed_array(len);
+                    return Ok(Value::Ref(h));
+                }
+                "getColor" => return Ok(Value::Int(-16_777_216)),
+                "getColorStateList" => {
+                    let h = self.new_holder("Landroid/content/res/ColorStateList;");
+                    return Ok(Value::Ref(h));
+                }
+                "getDrawable" => {
+                    let h = self.new_holder("Landroid/graphics/drawable/Drawable;");
+                    return Ok(Value::Ref(h));
+                }
+                "getBoolean" => return Ok(Value::Int(0)),
+                "getInteger" => return Ok(Value::Int(0)),
+                "getDimension" => return Ok(Value::Float(0.0)),
+                "getDimensionPixelSize" | "getDimensionPixelOffset" => {
+                    return Ok(Value::Int(0))
+                }
+                _ => {}
+            }
+        }
+        // PackageManager: enough for the ubiquitous package/version probes.
+        if cdot == "android.content.pm.PackageManager" {
+            let recv_pkg = args
+                .get(1)
+                .and_then(|v| self.string_text(v))
+                .map(str::to_string);
+            match name.as_str() {
+                "getPackageInfo" | "getApplicationInfo" => {
+                    let desc = if name == "getPackageInfo" {
+                        "Landroid/content/pm/PackageInfo;"
+                    } else {
+                        "Landroid/content/pm/ApplicationInfo;"
+                    };
+                    let h = self.new_holder(desc);
+                    let pkg = recv_pkg
+                        .clone()
+                        .unwrap_or_else(|| self.package_name.clone());
+                    let ps = self.new_string(&pkg);
+                    let vs = self.new_string("1.0");
+                    let base = desc.replace('/', ".").trim_start_matches('L').trim_end_matches(';').to_string();
+                    if let Some(o) = self.heap.get_mut(h as usize) {
+                        o.fields.insert(format!("{base}:packageName"), Value::Ref(ps));
+                        o.fields.insert(format!("{base}:versionName"), Value::Ref(vs));
+                        o.fields.insert(format!("{base}:versionCode"), Value::Int(1));
+                        o.fields.insert(format!("{base}:longVersionCode"), Value::Long(1));
+                    }
+                    return Ok(Value::Ref(h));
+                }
+                "getInstalledPackages" | "getInstalledApplications"
+                | "queryIntentActivities" | "queryIntentServices" => {
+                    let h = self.new_holder("Ljava/util/ArrayList;");
+                    self.heap[h as usize].elems = Some(Vec::new());
+                    return Ok(Value::Ref(h));
+                }
+                "getLaunchIntentForPackage" => {
+                    return Ok(self.service("Landroid/content/Intent;"));
+                }
+                "checkPermission" => return Ok(Value::Int(0)),
+                "resolveActivity" => return Ok(Value::Ref(0)),
+                _ => {
+                    let _ = recv_pkg;
+                }
+            }
+        }
+        if (cdot == "android.app.Activity" || cdot == "android.content.Context")
+            && name == "getPackageManager"
+        {
+            return Ok(self.service("Landroid/content/pm/PackageManager;"));
+        }
+
+        // org.json: a modelled JSON tree per heap object (see JsonValue).
+        // Apps parse bridge messages with it — Wynk's postMessage handler
+        // branches on has("inset") / has("media") / has("open") — so a
+        // constructor that stored nothing sent every live message nowhere.
+        if cdot == "org.json.JSONObject" || cdot == "org.json.JSONArray" {
+            let is_obj = cdot == "org.json.JSONObject";
+            let recv = args.first().map(|v| v.as_ref()).unwrap_or(0);
+            match name.as_str() {
+                "<init>" => {
+                    let parsed = match args.get(1).and_then(|v| self.string_text(v)) {
+                        Some(text) => match parse_json(text) {
+                            Ok(v) => v,
+                            Err(e) => {
+                                return Err(self.throw_java(
+                                    "Lorg/json/JSONException;",
+                                    &format!("{e} in {text}"),
+                                ))
+                            }
+                        },
+                        None => {
+                            if is_obj {
+                                JsonValue::Obj(Vec::new())
+                            } else {
+                                JsonValue::Arr(Vec::new())
+                            }
+                        }
+                    };
+                    if recv != 0 {
+                        self.json_values.insert(recv, parsed);
+                    }
+                    return Ok(Value::Void);
+                }
+                "toString" => {
+                    let text = self
+                        .json_of(recv)
+                        .map(|v| v.to_compact())
+                        .unwrap_or_else(|| if is_obj { "{}".into() } else { "[]".into() });
+                    let s = self.new_string(&text);
+                    return Ok(Value::Ref(s));
+                }
+                "length" => {
+                    let n = match self.json_of(recv) {
+                        Some(JsonValue::Obj(p)) => p.len(),
+                        Some(JsonValue::Arr(a)) => a.len(),
+                        _ => 0,
+                    };
+                    return Ok(Value::Int(n as i32));
+                }
+                "has" => {
+                    let key = args
+                        .get(1)
+                        .and_then(|v| self.string_text(v))
+                        .unwrap_or("")
+                        .to_string();
+                    let hit = self
+                        .json_of(recv)
+                        .and_then(|v| v.get(&key).cloned())
+                        .is_some();
+                    return Ok(Value::Int(i32::from(hit)));
+                }
+                "isNull" => {
+                    let key = args
+                        .get(1)
+                        .and_then(|v| self.string_text(v))
+                        .unwrap_or("")
+                        .to_string();
+                    let is_null = match self.json_of(recv).and_then(|v| v.get(&key).cloned()) {
+                        Some(JsonValue::Null) | None => true,
+                        _ => false,
+                    };
+                    return Ok(Value::Int(i32::from(is_null)));
+                }
+                "optString" | "getString" => {
+                    let (value, fallback): (Option<JsonValue>, String) =
+                        if is_obj {
+                            let key = args
+                                .get(1)
+                                .and_then(|v| self.string_text(v))
+                                .unwrap_or("")
+                                .to_string();
+                            let fb = args
+                                .get(2)
+                                .and_then(|v| self.string_text(v))
+                                .unwrap_or("")
+                                .to_string();
+                            (
+                                self.json_of(recv).and_then(|v| v.get(&key).cloned()),
+                                fb,
+                            )
+                        } else {
+                            let idx = args.get(1).map(|v| v.as_int()).unwrap_or(-1);
+                            let fb = args
+                                .get(2)
+                                .and_then(|v| self.string_text(v))
+                                .unwrap_or("")
+                                .to_string();
+                            (
+                                self.json_of(recv).and_then(|v| match v {
+                                    JsonValue::Arr(a) => {
+                                        a.get(idx.max(0) as usize).cloned()
+                                    }
+                                    _ => None,
+                                }),
+                                fb,
+                            )
+                        };
+                    return Ok(match value {
+                        Some(JsonValue::Null) | None => {
+                            if name == "getString" && matches!(value, None) {
+                                return Err(self.throw_java(
+                                    "Lorg/json/JSONException;",
+                                    "No value for key",
+                                ));
+                            }
+                            let s = self.new_string(&fallback);
+                            Value::Ref(s)
+                        }
+                        Some(v) => {
+                            let s = self.new_string(&v.as_display());
+                            Value::Ref(s)
+                        }
+                    });
+                }
+                "optJSONObject" | "getJSONObject" | "optJSONArray" | "getJSONArray" => {
+                    let want_obj = name.contains("JSONObject");
+                    let value: Option<JsonValue> = if is_obj {
+                        let key = args
+                            .get(1)
+                            .and_then(|v| self.string_text(v))
+                            .unwrap_or("")
+                            .to_string();
+                        self.json_of(recv).and_then(|v| v.get(&key).cloned())
+                    } else {
+                        let idx = args.get(1).map(|v| v.as_int()).unwrap_or(-1);
+                        self.json_of(recv).and_then(|v| match v {
+                            JsonValue::Arr(a) => a.get(idx.max(0) as usize).cloned(),
+                            _ => None,
+                        })
+                    };
+                    let matched = match (&value, want_obj) {
+                        (Some(JsonValue::Obj(_)), true) => true,
+                        (Some(JsonValue::Arr(_)), false) => true,
+                        _ => false,
+                    };
+                    if !matched {
+                        if name.starts_with("get") {
+                            return Err(self.throw_java(
+                                "Lorg/json/JSONException;",
+                                "not the requested JSON type",
+                            ));
+                        }
+                        return Ok(Value::Ref(0));
+                    }
+                    let desc = if want_obj {
+                        "Lorg/json/JSONObject;"
+                    } else {
+                        "Lorg/json/JSONArray;"
+                    };
+                    let holder = self.new_holder(desc);
+                    if let Some(v) = value {
+                        self.json_values.insert(holder, v);
+                    }
+                    return Ok(Value::Ref(holder));
+                }
+                "optInt" | "getInt" | "optLong" | "getLong" | "optBoolean" | "getBoolean"
+                | "optDouble" | "getDouble" => {
+                    let is_long = name.ends_with("Long");
+                    let is_bool = name.ends_with("Boolean");
+                    let is_double = name.ends_with("Double");
+                    let value: Option<JsonValue> = if is_obj {
+                        let key = args
+                            .get(1)
+                            .and_then(|v| self.string_text(v))
+                            .unwrap_or("")
+                            .to_string();
+                        self.json_of(recv).and_then(|v| v.get(&key).cloned())
+                    } else {
+                        let idx = args.get(1).map(|v| v.as_int()).unwrap_or(-1);
+                        self.json_of(recv).and_then(|v| match v {
+                            JsonValue::Arr(a) => a.get(idx.max(0) as usize).cloned(),
+                            _ => None,
+                        })
+                    };
+                    let num: f64 = match &value {
+                        Some(JsonValue::Num(n)) => n.parse().unwrap_or(0.0),
+                        Some(JsonValue::Str(s)) => s.parse().unwrap_or(0.0),
+                        Some(JsonValue::Bool(b)) => f64::from(*b),
+                        _ => args.get(2).map(|v| v.as_f64()).unwrap_or(0.0),
+                    };
+                    if is_bool {
+                        return Ok(Value::Int(i32::from(num != 0.0)));
+                    }
+                    if is_double {
+                        return Ok(Value::Double(num));
+                    }
+                    if is_long {
+                        return Ok(Value::Long(num as i64));
+                    }
+                    return Ok(Value::Int(num as i32));
+                }
+                "opt" | "get" => {
+                    let value: Option<JsonValue> = if is_obj {
+                        let key = args
+                            .get(1)
+                            .and_then(|v| self.string_text(v))
+                            .unwrap_or("")
+                            .to_string();
+                        self.json_of(recv).and_then(|v| v.get(&key).cloned())
+                    } else {
+                        let idx = args.get(1).map(|v| v.as_int()).unwrap_or(-1);
+                        self.json_of(recv).and_then(|v| match v {
+                            JsonValue::Arr(a) => a.get(idx.max(0) as usize).cloned(),
+                            _ => None,
+                        })
+                    };
+                    return Ok(match value {
+                        Some(v) => self.json_to_value(&v),
+                        None => Value::Ref(0),
+                    });
+                }
+                "put" => {
+                    if is_obj {
+                        if let Some(key) = args
+                            .get(1)
+                            .and_then(|v| self.string_text(v))
+                            .map(str::to_string)
+                        {
+                            let val = args
+                                .get(2)
+                                .cloned()
+                                .unwrap_or(Value::Ref(0));
+                            let jv = self.value_to_json(&val, &sig);
+                            let entry = self
+                                .json_values
+                                .entry(recv)
+                                .or_insert_with(|| JsonValue::Obj(Vec::new()));
+                            if let JsonValue::Obj(pairs) = entry {
+                                if let Some(slot) =
+                                    pairs.iter_mut().find(|(k, _)| *k == key)
+                                {
+                                    slot.1 = jv;
+                                } else {
+                                    pairs.push((key, jv));
+                                }
+                            }
+                        }
+                        return Ok(Value::Ref(recv));
+                    }
+                    // JSONArray.put(value) / put(index, value)
+                    let (idx, val) = if args.len() >= 3 {
+                        (
+                            Some(args[1].as_int().max(0) as usize),
+                            args[2].clone(),
+                        )
+                    } else {
+                        (None, args.get(1).cloned().unwrap_or(Value::Ref(0)))
+                    };
+                    let jv = self.value_to_json(&val, &sig);
+                    let entry = self
+                        .json_values
+                        .entry(recv)
+                        .or_insert_with(|| JsonValue::Arr(Vec::new()));
+                    if let JsonValue::Arr(items) = entry {
+                        match idx {
+                            Some(i) if i < items.len() => items[i] = jv,
+                            Some(i) => {
+                                while items.len() < i {
+                                    items.push(JsonValue::Null);
+                                }
+                                items.push(jv);
+                            }
+                            None => items.push(jv),
+                        }
+                    }
+                    return Ok(Value::Int(1));
+                }
+                "remove" => {
+                    if is_obj {
+                        if let Some(key) = args
+                            .get(1)
+                            .and_then(|v| self.string_text(v))
+                            .map(str::to_string)
+                        {
+                            if let Some(JsonValue::Obj(pairs)) =
+                                self.json_values.get_mut(&recv)
+                            {
+                                pairs.retain(|(k, _)| *k != key);
+                            }
+                        }
+                    }
+                    return Ok(Value::Ref(0));
+                }
+                _ => {}
+            }
         }
         if cdot == "org.json.JSONObject" && name == "quote" {
             // org.json is framework surface on Android, not app code. The
@@ -4978,6 +6364,37 @@ fn obj(&self, r: u32) -> Option<&Object> {
         // block below (copy constructors must copy). This blanket arm used
         // to shadow it, leaving every `new HashSet<>(collection)` empty.
         if name == "<init>" && !class.starts_with("java/util/") {
+            // Enum(String, int): remember name+ordinal in the same slots
+            // the dedicated Enum block below reads. Without this every
+            // ordinal() was 0 and $SwitchMap arrays stayed all-zero.
+            if class == "java/lang/Enum" {
+                if let Some(recv) = args.first().map(|v| v.as_ref()) {
+                    if self.obj(recv).is_some() {
+                        let ord = args.get(2).map(|v| v.as_int()).unwrap_or(0);
+                        let name_ref =
+                            args.get(1).cloned().unwrap_or(Value::Ref(0));
+                        let heap_idx = recv as usize;
+                        self.heap[heap_idx].value = Some(Value::Int(ord));
+                        self.heap[heap_idx].elems =
+                            Some(vec![name_ref, Value::Int(ord)]);
+                    }
+                }
+                return Ok(Value::Void);
+            }
+            // java.lang.ref.Reference<T>(T): remember the referent so
+            // get() can return it — LifecycleRegistry holds its owner in a
+            // WeakReference and treats a null get() as "Garbage collected".
+            if class.starts_with("java/lang/ref/") {
+                if let Some(recv) = args.first().map(|v| v.as_ref()) {
+                    if self.obj(recv).is_some() {
+                        let referent = args.get(1).cloned().unwrap_or(Value::Ref(0));
+                        self.heap[recv as usize]
+                            .fields
+                            .insert("ref:referent".into(), referent);
+                    }
+                }
+                return Ok(Value::Void);
+            }
             // A throwable's message is the only part of an uncaught exception
             // that says what actually went wrong. Keep it so exception_text
             // can report it instead of just the class name.
@@ -5280,10 +6697,93 @@ fn obj(&self, r: u32) -> Option<&Object> {
         // One thread, always the same one. Compose keys snapshots and slot
         // tables off it, and a stable identity is all they need.
         if cdot == "java.lang.Thread" && name == "currentThread" {
-            return Ok(Value::Ref(self.thread));
+            return Ok(Value::Ref(self.main_thread()));
         }
         if cdot == "java.lang.Thread" && name == "getStackTrace" {
             return Ok(self.stack_trace());
+        }
+        // java.util.Random / ThreadLocalRandom: one LCG per instance, kept
+        // in a fields slot. ThreadLocalRandom.current() must be a stable
+        // singleton — Kotlin's Random adapter null-checks it on every use
+        // ("current(...) must not be null"), which killed apps that merely
+        // generated an ActivityResult request key.
+        if cdot == "java.util.concurrent.ThreadLocalRandom" && name == "current" {
+            return Ok(self.service("Ljava/util/concurrent/ThreadLocalRandom;"));
+        }
+        if cdot == "java.util.Random" || cdot == "java.util.concurrent.ThreadLocalRandom" {
+            let recv = args.first().map(|v| v.as_ref()).unwrap_or(0);
+            let mut next_u64 = |rt: &mut Runtime| -> u64 {
+                let st = rt
+                    .heap
+                    .get(recv as usize)
+                    .and_then(|o| o.fields.get("random:state"))
+                    .map(|v| v.as_long() as u64)
+                    .unwrap_or(0x2545_F491_4F6C_DD1D ^ (recv as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+                let next = st
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                if let Some(o) = rt.heap.get_mut(recv as usize) {
+                    o.fields
+                        .insert("random:state".into(), Value::Long(next as i64));
+                }
+                next >> 11
+            };
+            match name.as_str() {
+                "nextInt" => {
+                    let bound = args.get(1).map(|v| v.as_int()).unwrap_or(0);
+                    let r = next_u64(self);
+                    if args.len() >= 2 {
+                        if bound <= 0 {
+                            return Err(self.throw_java(
+                                "Ljava/lang/IllegalArgumentException;",
+                                &format!("bound must be positive: {bound}"),
+                            ));
+                        }
+                        return Ok(Value::Int((r % bound as u64) as i32));
+                    }
+                    return Ok(Value::Int((r >> 21) as i32));
+                }
+                "nextLong" => {
+                    let hi = next_u64(self);
+                    let lo = next_u64(self);
+                    return Ok(Value::Long(((hi << 21) | (lo >> 42)) as i64));
+                }
+                "nextDouble" => {
+                    let r = next_u64(self);
+                    return Ok(Value::Double((r >> 11) as f64 / (1u64 << 53) as f64));
+                }
+                "nextFloat" => {
+                    let r = next_u64(self);
+                    return Ok(Value::Float(((r >> 40) as f32) / ((1u64 << 24) as f32)));
+                }
+                "nextBoolean" => {
+                    let r = next_u64(self);
+                    return Ok(Value::Int(i32::from(r & 1 == 1)));
+                }
+                "nextBytes" => {
+                    if let Some(arr) = args.get(1).map(|v| v.as_ref()) {
+                        let len = self
+                            .heap
+                            .get(arr as usize)
+                            .and_then(|o| o.elems.as_ref())
+                            .map(|e| e.len())
+                            .unwrap_or(0);
+                        for i in 0..len {
+                            let b = (next_u64(self) & 0xff) as i32;
+                            let byte = if b > 127 { b - 256 } else { b };
+                            if let Some(e) =
+                                self.heap.get_mut(arr as usize).and_then(|o| o.elems.as_mut())
+                            {
+                                if i < e.len() {
+                                    e[i] = Value::Int(byte);
+                                }
+                            }
+                        }
+                    }
+                    return Ok(Value::Void);
+                }
+                _ => {}
+            }
         }
         // A Charset is a named codec. Nothing here transcodes text, so the
         // name is the whole object -- but it has to be non-null: callers pass
@@ -5567,17 +7067,35 @@ fn obj(&self, r: u32) -> Option<&Object> {
             match name.as_str() {
                 "hashCode" => return Ok(Value::Int(0)),
                 "getClass" => {
-                    let t = self
-                        .obj(args.first().map(|v| v.as_ref()).unwrap_or(0))
-                        .map(|o| o.class_idx)
-                        .unwrap_or(NO_INDEX);
+                    let recv = args.first().map(|v| v.as_ref()).unwrap_or(0);
+                    let (odex, t) = self
+                        .obj(recv)
+                        .map(|o| (o.dex, o.class_idx))
+                        .unwrap_or((self.cur, NO_INDEX));
+                    // The Class object must live in the receiver's DEX:
+                    // `represents` is an index into that file.
+                    let saved = self.cur;
+                    self.cur = odex;
                     let c = self.new_class_object(t);
+                    self.cur = saved;
                     return Ok(Value::Ref(c));
                 }
                 "toString" => {
+                    let recv = args.first().map(|v| v.as_ref()).unwrap_or(0);
+                    // A String (or StringBuilder, whose content lives in the
+                    // same slot) stringifies to its content, not its class
+                    // name — returning "java/lang/String" here garbled every
+                    // exception message built through Object.toString().
+                    if self
+                        .obj(recv)
+                        .map(|o| o.string.is_some())
+                        .unwrap_or(false)
+                    {
+                        return Ok(args[0].clone());
+                    }
                     let t = self
-                        .obj(args.first().map(|v| v.as_ref()).unwrap_or(0))
-                        .map(|o| self.d().class_name(o.class_idx))
+                        .obj(recv)
+                        .map(|o| self.dexes[o.dex].class_name(o.class_idx).to_string())
                         .unwrap_or_default();
                     let r = self.new_string(&t);
                     return Ok(Value::Ref(r));
@@ -5855,6 +7373,17 @@ fn obj(&self, r: u32) -> Option<&Object> {
                 "getAttributes" => {
                     return Ok(self.service("Landroid/view/WindowManager$LayoutParams;"));
                 }
+                "getCallback" => {
+                    // The Activity is its own Window.Callback on Android.
+                    // Returning Void here made AppCompat throw
+                    // "Window callback may not be null" during onCreate.
+                    if self.activity != 0 {
+                        return Ok(Value::Ref(self.activity));
+                    }
+                    return Ok(self.service("Landroid/view/Window$Callback;"));
+                }
+                "setCallback" => return Ok(Value::Void),
+                "getContext" => return Ok(self.application()),
                 _ => return Ok(Value::Void),
             }
         }
@@ -6003,12 +7532,26 @@ fn obj(&self, r: u32) -> Option<&Object> {
             }
         }
 
-        if class == "java/lang/Enum" && name == "compareTo" {
-            // Without the enum's declaration order, ordering by identity hash
-            // is at least stable and antisymmetric, which is what callers need.
-            let other = args.get(1).map(|v| v.as_ref()).unwrap_or(0);
-            let a_id = args.first().map(|v| v.as_ref()).unwrap_or(0);
-            return Ok(Value::Int((a_id as i32).cmp(&(other as i32)) as i32));
+        if name == "compareTo"
+            && (class == "java/lang/Enum"
+                || self.is_instance_named(
+                    args.first().map(|v| v.as_ref()).unwrap_or(0),
+                    "Ljava/lang/Enum;",
+                ))
+        {
+            let ord_of = |rt: &Runtime, r: u32| -> i32 {
+                rt.obj(r)
+                    .and_then(|o| {
+                        o.value
+                            .clone()
+                            .or_else(|| o.elems.as_ref().and_then(|e| e.get(1).cloned()))
+                    })
+                    .map(|v| v.as_int())
+                    .unwrap_or(0)
+            };
+            let a = ord_of(self, args.first().map(|v| v.as_ref()).unwrap_or(0));
+            let b = ord_of(self, args.get(1).map(|v| v.as_ref()).unwrap_or(0));
+            return Ok(Value::Int(a.cmp(&b) as i32));
         }
 
         // android.app.Activity accessors. An Activity launched this way has a
@@ -6117,8 +7660,167 @@ fn obj(&self, r: u32) -> Option<&Object> {
                     let r = self.new_string(&n);
                     return Ok(Value::Ref(r));
                 }
+                "getCanonicalName" => {
+                    // Null for anonymous/local classes — ViewModelProvider
+                    // throws "Local and anonymous classes can not be
+                    // ViewModels" on exactly that null, so this must answer
+                    // for ordinary named classes.
+                    let full = args
+                        .first()
+                        .and_then(|v| self.obj(v.as_ref()))
+                        .and_then(|o| o.represents.map(|t| (o.dex, t)))
+                        .map(|(d, t)| self.dexes[d].class_name(t).replace('/', "."))
+                        .unwrap_or_default();
+                    let is_anon = full
+                        .rsplit('$')
+                        .next()
+                        .map(|seg| seg.chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false))
+                        .unwrap_or(false);
+                    if is_anon || full.is_empty() {
+                        return Ok(Value::Ref(0));
+                    }
+                    let canon = full.replace('$', ".");
+                    let r = self.new_string(&canon);
+                    return Ok(Value::Ref(r));
+                }
+                "isAnonymousClass" => {
+                    let full = args
+                        .first()
+                        .and_then(|v| self.obj(v.as_ref()))
+                        .and_then(|o| o.represents.map(|t| (o.dex, t)))
+                        .map(|(d, t)| self.dexes[d].class_name(t).to_string())
+                        .unwrap_or_default();
+                    let anon = full
+                        .rsplit('$')
+                        .next()
+                        .map(|seg| seg.chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false))
+                        .unwrap_or(false);
+                    return Ok(Value::Int(i32::from(anon)));
+                }
+                "isLocalClass" | "isMemberClass" | "isPrimitive" => {
+                    let full = args
+                        .first()
+                        .and_then(|v| self.obj(v.as_ref()))
+                        .and_then(|o| o.represents.map(|t| (o.dex, t)))
+                        .map(|(d, t)| self.dexes[d].type_name(t).to_string())
+                        .unwrap_or_default();
+                    let v = match name.as_str() {
+                        "isPrimitive" => full.len() == 1,
+                        "isLocalClass" => full.rsplit('$').next().map(|seg| {
+                            seg.chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false)
+                                && seg.chars().any(|c| c.is_ascii_alphabetic())
+                        }).unwrap_or(false),
+                        _ => full.contains('$'),
+                    };
+                    return Ok(Value::Int(i32::from(v)));
+                }
+                "isArray" => {
+                    let t = args
+                        .first()
+                        .and_then(|v| self.obj(v.as_ref()))
+                        .and_then(|o| o.represents.map(|x| (o.dex, x)))
+                        .map(|(d, t)| self.dexes[d].type_name(t).starts_with('['))
+                        .unwrap_or(false);
+                    return Ok(Value::Int(i32::from(t)));
+                }
+                "isInterface" | "isEnum" => {
+                    let v = represented
+                        .and_then(|t| {
+                            let (d, _) = args
+                                .first()
+                                .and_then(|v| self.obj(v.as_ref()))
+                                .map(|o| (o.dex, o.class_idx))
+                                .unwrap_or((self.cur, t));
+                            self.dexes[d].class_def(t).map(|cd| (d, cd))
+                        })
+                        .map(|(d, cd)| {
+                            if name == "isInterface" {
+                                cd.access_flags & 0x0200 != 0
+                            } else {
+                                cd.superclass_idx != NO_INDEX
+                                    && self.dexes[d].type_name(cd.superclass_idx)
+                                        == "Ljava/lang/Enum;"
+                            }
+                        })
+                        .unwrap_or(false);
+                    return Ok(Value::Int(i32::from(v)));
+                }
+                "getSuperclass" => {
+                    let sup = represented.and_then(|t| {
+                        let (d, _) = args
+                            .first()
+                            .and_then(|v| self.obj(v.as_ref()))
+                            .map(|o| (o.dex, o.class_idx))
+                            .unwrap_or((self.cur, t));
+                        self.dexes[d]
+                            .class_def(t)
+                            .filter(|cd| cd.superclass_idx != NO_INDEX)
+                            .map(|cd| (d, cd.superclass_idx))
+                    });
+                    return Ok(match sup {
+                        Some((d, t)) => {
+                            let saved = self.cur;
+                            self.cur = d;
+                            let c = self.new_class_object(t);
+                            self.cur = saved;
+                            Value::Ref(c)
+                        }
+                        None => Value::Ref(0),
+                    });
+                }
+                "getInterfaces" => {
+                    let t = self.type_index_for("Ljava/lang/Class;");
+                    let a = self.new_array(t, 0);
+                    return Ok(Value::Ref(a));
+                }
+                "getComponentType" => {
+                    let desc = args
+                        .first()
+                        .and_then(|v| self.obj(v.as_ref()))
+                        .and_then(|o| o.represents.map(|t| (o.dex, t)))
+                        .map(|(d, t)| self.dexes[d].type_name(t).to_string())
+                        .unwrap_or_default();
+                    if let Some(comp) = desc.strip_prefix('[') {
+                        let (dex, t) = self
+                            .resolve_class_any(comp)
+                            .unwrap_or_else(|| (self.cur, self.type_index_for(comp)));
+                        let saved = self.cur;
+                        self.cur = dex;
+                        let c = self.new_class_object(t);
+                        self.cur = saved;
+                        return Ok(Value::Ref(c));
+                    }
+                    return Ok(Value::Ref(0));
+                }
+                "getClassLoader" => {
+                    return Ok(self.service("Ljava/lang/ClassLoader;"));
+                }
+                "getModifiers" => {
+                    let m = represented
+                        .and_then(|t| {
+                            let (d, _) = args
+                                .first()
+                                .and_then(|v| self.obj(v.as_ref()))
+                                .map(|o| (o.dex, o.class_idx))
+                                .unwrap_or((self.cur, t));
+                            self.dexes[d].class_def(t).map(|cd| cd.access_flags)
+                        })
+                        .unwrap_or(0);
+                    return Ok(Value::Int(m as i32));
+                }
                 _ => {}
             }
+        }
+
+        if cdot == "java.lang.Package" && name == "getName" {
+            let recv = args.first().map(|v| v.as_ref()).unwrap_or(0);
+            let pkg = self
+                .heap
+                .get(recv as usize)
+                .and_then(|o| o.string.clone())
+                .unwrap_or_default();
+            let r = self.new_string(&pkg);
+            return Ok(Value::Ref(r));
         }
 
         if (class == "java/lang/String" || class == "java/lang/StringBuilder")
@@ -6614,7 +8316,16 @@ fn obj(&self, r: u32) -> Option<&Object> {
             }
             return Ok(Value::Void);
         }
-        if class == "java/lang/Enum" && name == "ordinal" {
+        // Enums are usually called through the subclass ref
+        // (E$Color.ordinal()), so gate on the receiver being an Enum
+        // instance rather than on the method-ref class.
+        if name == "ordinal"
+            && (class == "java/lang/Enum"
+                || self.is_instance_named(
+                    args.first().map(|v| v.as_ref()).unwrap_or(0),
+                    "Ljava/lang/Enum;",
+                ))
+        {
             let recv = args.first().map(|v| v.as_ref()).unwrap_or(0);
             let ord = self
                 .obj(recv)
@@ -6630,6 +8341,41 @@ fn obj(&self, r: u32) -> Option<&Object> {
                 })
                 ;
             return Ok(Value::Int(ord));
+        }
+        if (name == "name" || name == "toString")
+            && (class == "java/lang/Enum"
+                || self.is_instance_named(
+                    args.first().map(|v| v.as_ref()).unwrap_or(0),
+                    "Ljava/lang/Enum;",
+                ))
+        {
+            let recv = args.first().map(|v| v.as_ref()).unwrap_or(0);
+            let n = self
+                .obj(recv)
+                .and_then(|o| o.elems.as_ref().and_then(|e| e.first().cloned()))
+                .unwrap_or(Value::Ref(0));
+            return Ok(n);
+        }
+        if (cdot == "java.lang.ref.Reference"
+            || cdot == "java.lang.ref.WeakReference"
+            || cdot == "java.lang.ref.SoftReference"
+            || cdot == "java.lang.ref.PhantomReference")
+            && (name == "get" || name == "clear")
+        {
+            let recv = args.first().map(|v| v.as_ref()).unwrap_or(0);
+            if name == "clear" {
+                if let Some(o) = self.heap.get_mut(recv as usize) {
+                    o.fields.insert("ref:referent".into(), Value::Ref(0));
+                }
+                return Ok(Value::Void);
+            }
+            let v = self
+                .heap
+                .get(recv as usize)
+                .and_then(|o| o.fields.get("ref:referent"))
+                .cloned()
+                .unwrap_or(Value::Ref(0));
+            return Ok(v);
         }
         if cdot.ends_with("jvm.internal.Reflection") && name == "getOrCreateKotlinClass" {
             let recv = args.first().map(|v| v.as_ref()).unwrap_or(0);
@@ -6865,8 +8611,29 @@ fn obj(&self, r: u32) -> Option<&Object> {
             let b = args.get(3).map(|v| v.as_int()).unwrap_or(0);
             return Ok(Value::Int((a << 24) | (r << 16) | (g << 8) | b));
         }
-        if cdot == "java.lang.Object" && name == "clone" {
-            return Ok(args.first().cloned().unwrap_or(Value::Ref(0)));
+        if name == "clone" && (cdot == "java.lang.Object" || cdot.starts_with('[')) {
+            // Array clone() is referenced through the array type
+            // ([Ljava/lang/Object;.clone), not java.lang.Object — missing
+            // that made every Enum.values() return null. Shallow-copy.
+            let recv = args.first().map(|v| v.as_ref()).unwrap_or(0);
+            let Some(src) = self.obj(recv).cloned() else {
+                return Ok(Value::Ref(0));
+            };
+            let saved = self.cur;
+            self.cur = src.dex;
+            let copy = self.alloc(src.class_idx);
+            self.cur = saved;
+            if let Some(o) = self.heap.get_mut(copy as usize) {
+                o.fields = src.fields.clone();
+                o.string = src.string.clone();
+                o.elems = src.elems.clone();
+                o.represents = src.represents;
+                o.value = src.value.clone();
+            }
+            if let Some(j) = self.json_values.get(&recv).cloned() {
+                self.json_values.insert(copy, j);
+            }
+            return Ok(Value::Ref(copy));
         }
         if cdot == "java.lang.Class" && name == "newInstance" {
             let recv = args.first().map(|v| v.as_ref()).unwrap_or(0);
@@ -6919,7 +8686,14 @@ fn obj(&self, r: u32) -> Option<&Object> {
             return Ok(self.service("Landroid/os/Looper;"));
         }
         if cdot == "android.os.Looper" && name == "getThread" {
-            return Ok(self.service("Ljava/lang/Thread;"));
+            // The main looper's thread IS the current thread in this
+            // runtime (one thread, ever). Handing back a different
+            // singleton here made LifecycleRegistry's main-thread check
+            // fail on every call ("must be called on the main thread").
+            return Ok(Value::Ref(self.main_thread()));
+        }
+        if cdot == "android.os.Looper" && name == "myLooper" {
+            return Ok(self.service("Landroid/os/Looper;"));
         }
         if cdot == "java.util.Locale" && name == "forLanguageTag" {
             let tag = args
@@ -6967,6 +8741,236 @@ fn obj(&self, r: u32) -> Option<&Object> {
             let r = self.new_class_object(t);
             self.cur = saved;
             return Ok(Value::Ref(r));
+        }
+        // java.lang.reflect.Field / Class.forName — the reflective
+        // field-access path DI frameworks, serializers and mod menus use.
+        // A Field holder carries its declaring class descriptor, name and
+        // type descriptor; get/set translate to the same `class:name`
+        // slots iput/iget use, so reflective and direct access agree.
+        if cdot == "java.lang.Class" && name == "forName" {
+            let n = args
+                .first()
+                .and_then(|v| self.string_text(v))
+                .unwrap_or("")
+                .to_string();
+            let desc = if n.starts_with('[') {
+                n.clone()
+            } else if n.is_empty() {
+                "Ljava/lang/Object;".to_string()
+            } else {
+                format!("L{};", n.replace('.', "/"))
+            };
+            let (dex, t) = self
+                .resolve_class_any(&desc)
+                .unwrap_or_else(|| (self.cur, self.type_index_for(&desc)));
+            let saved = self.cur;
+            self.cur = dex;
+            let r = self.new_class_object(t);
+            self.cur = saved;
+            return Ok(Value::Ref(r));
+        }
+        if cdot == "java.lang.Class"
+            && (name == "getDeclaredField" || name == "getField")
+        {
+            let owner_ref = args.first().map(|v| v.as_ref()).unwrap_or(0);
+            let (odex, otype) = self
+                .obj(owner_ref)
+                .and_then(|o| o.represents.map(|t| (o.dex, t)))
+                .unwrap_or((self.cur, NO_INDEX));
+            let fname = args
+                .get(1)
+                .and_then(|v| self.string_text(v))
+                .unwrap_or("")
+                .to_string();
+            let mut found: Option<(String, String)> = None;
+            let mut cur_type = otype;
+            let mut cur_dex = odex;
+            for _ in 0..64 {
+                if cur_type == NO_INDEX {
+                    break;
+                }
+                let dex = &self.dexes[cur_dex];
+                let owner_desc = dex.type_name(cur_type).to_string();
+                if let Some(f) = dex.fields.iter().find(|f| {
+                    f.class as TypeIdx == cur_type && dex.string(f.name) == fname
+                }) {
+                    found = Some((
+                        owner_desc,
+                        dex.type_name(f.typ as TypeIdx).to_string(),
+                    ));
+                    break;
+                }
+                if name == "getDeclaredField" {
+                    break;
+                }
+                match dex.class_def(cur_type) {
+                    Some(cd) if cd.superclass_idx != NO_INDEX => {
+                        let sup = dex.type_name(cd.superclass_idx).to_string();
+                        if dex.class_def(cd.superclass_idx).is_some() {
+                            cur_type = cd.superclass_idx;
+                        } else {
+                            match self.resolve_class_any(&sup) {
+                                Some((d, t)) => {
+                                    cur_dex = d;
+                                    cur_type = t;
+                                }
+                                None => break,
+                            }
+                        }
+                    }
+                    _ => break,
+                }
+            }
+            let Some((owner_desc, type_desc)) = found else {
+                return Err(self.throw_java("Ljava/lang/NoSuchFieldException;", &fname));
+            };
+            let h = self.new_holder("Ljava/lang/reflect/Field;");
+            let ns = self.new_string(&fname);
+            let os = self.new_string(&owner_desc);
+            let ts = self.new_string(&type_desc);
+            if let Some(o) = self.heap.get_mut(h as usize) {
+                o.fields.insert("reflect:name".into(), Value::Ref(ns));
+                o.fields.insert("reflect:ownerDesc".into(), Value::Ref(os));
+                o.fields.insert("reflect:typeDesc".into(), Value::Ref(ts));
+                o.fields.insert("reflect:owner".into(), Value::Ref(owner_ref));
+            }
+            return Ok(Value::Ref(h));
+        }
+        if cdot == "java.lang.Class"
+            && (name == "getDeclaredFields" || name == "getFields")
+        {
+            let owner_ref = args.first().map(|v| v.as_ref()).unwrap_or(0);
+            let (odex, otype) = self
+                .obj(owner_ref)
+                .and_then(|o| o.represents.map(|t| (o.dex, t)))
+                .unwrap_or((self.cur, NO_INDEX));
+            let mut holders: Vec<Value> = Vec::new();
+            let mut cur_type = otype;
+            let mut cur_dex = odex;
+            for _ in 0..64 {
+                if cur_type == NO_INDEX {
+                    break;
+                }
+                let dex = &self.dexes[cur_dex];
+                let owner_desc = dex.type_name(cur_type).to_string();
+                let mine: Vec<(String, String)> = dex
+                    .fields
+                    .iter()
+                    .filter(|f| f.class as TypeIdx == cur_type)
+                    .map(|f| {
+                        (
+                            dex.string(f.name).to_string(),
+                            dex.type_name(f.typ as TypeIdx).to_string(),
+                        )
+                    })
+                    .collect();
+                // Resolve the superclass hop before allocating holders
+                // (the dex borrow must end before &mut self calls).
+                let super_target: Option<(usize, TypeIdx)> =
+                    match dex.class_def(cur_type) {
+                        Some(cd) if cd.superclass_idx != NO_INDEX => {
+                            if dex.class_def(cd.superclass_idx).is_some() {
+                                Some((cur_dex, cd.superclass_idx))
+                            } else {
+                                let sup =
+                                    dex.type_name(cd.superclass_idx).to_string();
+                                self.resolve_class_any(&sup)
+                            }
+                        }
+                        _ => None,
+                    };
+                for (fname, type_desc) in mine {
+                    let h = self.new_holder("Ljava/lang/reflect/Field;");
+                    let ns = self.new_string(&fname);
+                    let os = self.new_string(&owner_desc);
+                    let ts = self.new_string(&type_desc);
+                    if let Some(o) = self.heap.get_mut(h as usize) {
+                        o.fields.insert("reflect:name".into(), Value::Ref(ns));
+                        o.fields.insert("reflect:ownerDesc".into(), Value::Ref(os));
+                        o.fields.insert("reflect:typeDesc".into(), Value::Ref(ts));
+                        o.fields.insert("reflect:owner".into(), Value::Ref(owner_ref));
+                    }
+                    holders.push(Value::Ref(h));
+                }
+                if name == "getDeclaredFields" {
+                    break;
+                }
+                match super_target {
+                    Some((d, t)) => {
+                        cur_dex = d;
+                        cur_type = t;
+                    }
+                    None => break,
+                }
+            }
+            let t = self.type_index_for("Ljava/lang/reflect/Field;");
+            let a = self.new_array(t, holders.len());
+            self.heap[a as usize].elems = Some(holders);
+            return Ok(Value::Ref(a));
+        }
+        if cdot == "java.lang.reflect.Field" {
+            let recv = args.first().map(|v| v.as_ref()).unwrap_or(0);
+            let get_str = |rt: &Runtime, r: u32, key: &str| -> String {
+                rt.heap
+                    .get(r as usize)
+                    .and_then(|o| o.fields.get(key))
+                    .and_then(|v| rt.string_text(v))
+                    .unwrap_or("")
+                    .to_string()
+            };
+            let fname = get_str(self, recv, "reflect:name");
+            let owner_desc = get_str(self, recv, "reflect:ownerDesc");
+            let type_desc = get_str(self, recv, "reflect:typeDesc");
+            let field_key = format!("{owner_desc}:{fname}");
+            match name.as_str() {
+                "getName" => {
+                    let s = self.new_string(&fname);
+                    return Ok(Value::Ref(s));
+                }
+                "getType" => {
+                    let (dex, t) = self
+                        .resolve_class_any(&type_desc)
+                        .unwrap_or_else(|| (self.cur, self.type_index_for(&type_desc)));
+                    let saved = self.cur;
+                    self.cur = dex;
+                    let c = self.new_class_object(t);
+                    self.cur = saved;
+                    return Ok(Value::Ref(c));
+                }
+                "get" => {
+                    let target = args.get(1).map(|v| v.as_ref()).unwrap_or(0);
+                    if target == 0 {
+                        if let Some(v) = self.statics.get(&field_key).cloned() {
+                            return Ok(v);
+                        }
+                    } else if let Some(o) = self.obj(target) {
+                        if let Some(v) = o.fields.get(&field_key).cloned() {
+                            return Ok(v);
+                        }
+                    }
+                    return Ok(match type_desc.chars().next() {
+                        Some('Z') | Some('B') | Some('C') | Some('S') | Some('I') => {
+                            Value::Int(0)
+                        }
+                        Some('J') => Value::Long(0),
+                        Some('F') => Value::Float(0.0),
+                        Some('D') => Value::Double(0.0),
+                        _ => Value::Ref(0),
+                    });
+                }
+                "set" => {
+                    let target = args.get(1).map(|v| v.as_ref()).unwrap_or(0);
+                    let val = args.get(2).cloned().unwrap_or(Value::Ref(0));
+                    if target == 0 {
+                        self.statics.insert(field_key, val);
+                    } else if let Some(o) = self.heap.get_mut(target as usize) {
+                        o.fields.insert(field_key, val);
+                    }
+                    return Ok(Value::Void);
+                }
+                "getModifiers" => return Ok(Value::Int(0)),
+                _ => {}
+            }
         }
         if cdot == "java.lang.Class" && name == "getDeclaredMethod" {
             let idx = self.new_holder("Ljava/lang/reflect/Method;");

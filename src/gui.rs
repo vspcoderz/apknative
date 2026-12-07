@@ -93,6 +93,7 @@ struct Gui {
     output: Option<Receiver<String>>,
     /// Whether the running child is a screenshot (vs a plain run).
     running_screenshot: bool,
+    live_running: bool,
     /// Where the running screenshot will land, loaded as a preview on exit.
     last_screenshot: Option<PathBuf>,
     preview: Option<egui::TextureHandle>,
@@ -124,26 +125,43 @@ impl Gui {
     }
 
     fn run_selected(&mut self) {
-        self.spawn_for_selected(false);
+        self.spawn_for_selected(0);
+    }
+
+    /// Launch the selected APK live: a real browser window for WebView apps
+    /// (bridge calls dispatched into the app), the interpreter console for
+    /// everything else. Closes when the window closes.
+    fn launch_selected(&mut self) {
+        self.spawn_for_selected(2);
     }
 
     /// Run the screenshot command for the selected APK: execute its
     /// lifecycle, capture its WebView, and render it with the system
     /// browser to `<apk-stem>-screenshot.png` next to the APK.
     fn screenshot_selected(&mut self) {
-        self.spawn_for_selected(true);
+        self.spawn_for_selected(1);
     }
 
-    fn spawn_for_selected(&mut self, screenshot: bool) {
+    fn spawn_for_selected(&mut self, mode: u8) {
+        let screenshot = mode == 1;
+        let live = mode == 2;
         let Some(path) = self.selected_path() else {
             return;
         };
         self.log.clear();
         self.started = Some(Instant::now());
         self.running_screenshot = screenshot;
+        self.live_running = live;
         let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("apknative"));
         let mut cmd = std::process::Command::new(exe);
-        if screenshot {
+        if live {
+            self.last_screenshot = None;
+            self.log.push(format!(
+                "> apknative live {} (opens a browser window \u{2014} close it to stop)",
+                path.display()
+            ));
+            cmd.arg("live").arg(&path);
+        } else if screenshot {
             let out = screenshot_path_for(&path);
             self.log.push(format!(
                 "> apknative screenshot {} {}",
@@ -252,6 +270,7 @@ impl Gui {
             self.child = None;
             self.output = None;
             self.started = None;
+            self.live_running = false;
             if self.running_screenshot {
                 self.running_screenshot = false;
                 if status.success() {
@@ -362,6 +381,12 @@ impl eframe::App for Gui {
         egui::Panel::bottom("actions").show(ui, |ui| {
             ui.horizontal(|ui| {
                 let can_run = self.selected.is_some() && !self.running();
+                let launch = ui
+                    .add_enabled(can_run, egui::Button::new("Launch app"))
+                    .on_hover_text("Open a live, interactive window for this app");
+                if launch.clicked() {
+                    self.launch_selected();
+                }
                 if ui.add_enabled(can_run, egui::Button::new("Run")).clicked() {
                     self.run_selected();
                 }
@@ -390,6 +415,8 @@ impl eframe::App for Gui {
                 if self.running() {
                     let what = if self.running_screenshot {
                         "screenshotting…"
+                    } else if self.live_running {
+                        "live — browser window open "
                     } else {
                         "running…"
                     };

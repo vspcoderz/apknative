@@ -20,6 +20,7 @@ pub struct Proto {
 #[derive(Debug, Clone)]
 pub struct FieldId {
     pub class: u16,
+    pub typ: u16,
     pub name: StrIdx,
 }
 
@@ -270,9 +271,10 @@ impl Dex {
         let mut fields = Vec::with_capacity(field_ids_size);
         for _ in 0..field_ids_size {
             let class = r.u16()?;
-            r.u16()?; // field type descriptor index
+            let typ = r.u16()?;
             fields.push(FieldId {
                 class,
+                typ,
                 name: r.u32()?,
             });
         }
