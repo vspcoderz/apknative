@@ -382,6 +382,26 @@ fn framework_superclass(desc: &str) -> Option<&'static str> {
             "Ljava/lang/IncompatibleClassChangeError;"
         }
         "Ljava/lang/Throwable;" => "Ljava/lang/Object;",
+        // Android view/activity hierarchy (framework classes never appear
+        // as DEX class defs, so catch/instance walks need these links).
+        "Landroid/view/View;" => "Ljava/lang/Object;",
+        "Landroid/view/ViewGroup;" => "Landroid/view/View;",
+        "Landroid/view/SurfaceView;" => "Landroid/view/View;",
+        "Landroid/opengl/GLSurfaceView;" => "Landroid/view/SurfaceView;",
+        "Landroid/webkit/WebView;" => "Landroid/view/ViewGroup;",
+        "Landroid/widget/TextView;" => "Landroid/view/View;",
+        "Landroid/widget/ImageView;" => "Landroid/view/View;",
+        "Landroid/widget/Button;" => "Landroid/widget/TextView;",
+        "Landroid/widget/EditText;" => "Landroid/widget/TextView;",
+        "Landroid/widget/LinearLayout;" => "Landroid/view/ViewGroup;",
+        "Landroid/widget/FrameLayout;" => "Landroid/view/ViewGroup;",
+        "Landroid/widget/RelativeLayout;" => "Landroid/view/ViewGroup;",
+        "Landroid/widget/ScrollView;" => "Landroid/view/ViewGroup;",
+        "Landroid/content/Context;" => "Ljava/lang/Object;",
+        "Landroid/content/ContextWrapper;" => "Landroid/content/Context;",
+        "Landroid/app/Activity;" => "Landroid/content/ContextWrapper;",
+        "Landroid/app/Service;" => "Landroid/content/ContextWrapper;",
+        "Landroid/app/Application;" => "Landroid/content/ContextWrapper;",
         // Kotlin's stdlib exceptions extend the JDK ones.
         "Lkotlin/io/FileAlreadyExistsException;" => "Ljava/io/IOException;",
         "Lkotlin/io/FileSystemException;" => "Ljava/io/IOException;",
@@ -599,7 +619,30 @@ pub struct Runtime {
     /// simulation (`--simulate-page` / `screenshot`). Recording instead of
     /// running them inline keeps lifecycle behaviour unchanged for apps
     /// that post in a loop.
-    posted_runnables: VecDeque<u32>,
+    posted_runnables: VecDeque<(u32, u64)>,
+    /// Runnables from Thread.start()/Executor.execute, pumped by frame().
+    spawned_runnables: VecDeque<u32>,
+    /// Frame counter for Handler.postDelayed due times (frame = 16ms).
+    frame_index: u64,
+    /// Absolute step deadline for the current slice (0 = none).
+    step_deadline: u64,
+    /// The recording Canvas object (one per runtime).
+    canvas_obj: u32,
+    /// Draw ops recorded since the last frame() call.
+    pub draw_ops: Vec<DrawOp>,
+    /// Views that already received onSizeChanged.
+    sized_views: HashSet<u32>,
+    /// Cached playable (drawn) view for frame()/touch dispatch.
+    playable_view: u32,
+    // Minimal recorded GL state for GLSurfaceView games (see frame()).
+    gl_clear_color: u32,
+    gl_point_size: f32,
+    gl_uniforms: std::collections::HashMap<i32, (f32, f32, f32, f32)>,
+    gl_buffers: std::collections::HashMap<i32, Vec<f32>>,
+    gl_bound_buffer: i32,
+    gl_attribs: std::collections::HashMap<i32, (i32, usize, usize, usize)>,
+    gl_next_handle: i32,
+    gl_sized: HashSet<u32>,
     /// The APK's package name from its manifest, for `getPackageName`.
     pub package_name: String,
     /// The WebView a Chromium boundary interface was created for
@@ -853,6 +896,42 @@ fn parse_json(text: &str) -> Result<JsonValue, String> {
     Ok(v)
 }
 
+/// Read a float argument from a register Value. Dalvik has no float
+/// constant load: float literals arrive as their bit pattern in an
+/// integer register (10.0f == 0x41200000), so Int/Long values must be
+/// reinterpreted, not converted numerically.
+pub fn val_f64(v: &Value) -> f64 {
+    match v {
+        Value::Double(d) => *d,
+        Value::Float(f) => *f as f64,
+        Value::Long(l) => f64::from_bits(*l as u64),
+        Value::Int(i) => f64::from_bits(*i as u32 as u64),
+        _ => 0.0,
+    }
+}
+
+pub fn val_f32(v: &Value) -> f32 {
+    match v {
+        Value::Float(f) => *f,
+        Value::Int(i) => f32::from_bits(*i as u32),
+        Value::Long(l) => f32::from_bits(*l as u32),
+        _ => 0.0,
+    }
+}
+
+/// One recorded Canvas draw operation, in view coordinates. The GUI
+/// paints these with egui; the CLI `play` command rasterizes them to PNG.
+#[derive(Clone, Debug)]
+pub enum DrawOp {
+    Color(u32),
+    Rect { x1: f32, y1: f32, x2: f32, y2: f32, color: u32, style: i32, stroke_width: f32 },
+    Circle { cx: f32, cy: f32, r: f32, color: u32, style: i32, stroke_width: f32 },
+    Line { x1: f32, y1: f32, x2: f32, y2: f32, color: u32, stroke_width: f32 },
+    Text { x: f32, y: f32, text: String, color: u32, size: f32 },
+    Path { pts: Vec<(f32, f32)>, color: u32, style: i32, stroke_width: f32 },
+    Bitmap { x: f32, y: f32, w: f32, h: f32, color: u32 },
+}
+
 /// What an app asked one `WebView` to do, captured at the shim boundary.
 ///
 /// A WebView-backed app (Wynk is the archetype: one Activity, one WebView,
@@ -932,6 +1011,21 @@ impl Runtime {
             document_start_scripts: Vec::new(),
             web_message_listeners: Vec::new(),
             posted_runnables: VecDeque::new(),
+            spawned_runnables: VecDeque::new(),
+            frame_index: 0,
+            step_deadline: 0,
+            canvas_obj: 0,
+            draw_ops: Vec::new(),
+            sized_views: HashSet::new(),
+            playable_view: 0,
+            gl_clear_color: 0xFF00_0000,
+            gl_point_size: 2.0,
+            gl_uniforms: std::collections::HashMap::new(),
+            gl_buffers: std::collections::HashMap::new(),
+            gl_bound_buffer: 0,
+            gl_attribs: std::collections::HashMap::new(),
+            gl_next_handle: 1,
+            gl_sized: HashSet::new(),
             package_name: String::new(),
             boundary_webview: 0,
             force_legacy_js_bridge: false,
@@ -1314,7 +1408,7 @@ impl Runtime {
     /// Run runnables recorded from `Handler.post` (bounded, errors ignored).
     fn run_posted_runnables(&mut self) {
         let mut ran = 0usize;
-        while let Some(r) = self.posted_runnables.pop_front() {
+        while let Some((r, _due)) = self.posted_runnables.pop_front() {
             ran += 1;
             if ran > 1000 {
                 break;
@@ -1328,6 +1422,677 @@ impl Runtime {
                 }
             }
         }
+    }
+
+    // ---- games: frame pump, Canvas recording, touch --------------------
+
+    fn canvas_obj(&mut self) -> u32 {
+        if self.canvas_obj == 0 {
+            self.canvas_obj = self.new_holder("Landroid/graphics/Canvas;");
+        }
+        self.canvas_obj
+    }
+
+    fn paint_props(&self, r: u32) -> (u32, i32, f32, f32) {
+        let get = |key: &str| {
+            self.heap
+                .get(r as usize)
+                .and_then(|o| o.fields.get(key))
+                .cloned()
+        };
+        let color = get("paint:color").map(|v| v.as_int() as u32).unwrap_or(0xFF00_0000);
+        let style = get("paint:style").map(|v| v.as_int()).unwrap_or(0);
+        let size = get("paint:textSize").map(|v| val_f32(&v)).unwrap_or(14.0);
+        let stroke = get("paint:strokeWidth").map(|v| val_f32(&v)).unwrap_or(1.0);
+        (color, style, size, stroke)
+    }
+
+    fn canvas_transform(&self, canvas: u32) -> (f32, f32, f32, f32) {
+        let get = |key: &str, def: f32| {
+            self.heap
+                .get(canvas as usize)
+                .and_then(|o| o.fields.get(key))
+                .map(|v| v.as_f32())
+                .unwrap_or(def)
+        };
+        (
+            get("canvas:tx", 0.0),
+            get("canvas:ty", 0.0),
+            get("canvas:sx", 1.0),
+            get("canvas:sy", 1.0),
+        )
+    }
+
+    fn rect_coords(&self, v: &Value) -> (f32, f32, f32, f32) {
+        let r = v.as_ref();
+        let get = |part: &str| -> f32 {
+            for key in [
+                format!("rect:{part}"),
+                format!("android.graphics.RectF:{part}"),
+                format!("Landroid/graphics/RectF;:{part}"),
+                format!("android.graphics.Rect:{part}"),
+                format!("Landroid/graphics/Rect;:{part}"),
+            ] {
+                if let Some(val) =
+                    self.heap.get(r as usize).and_then(|o| o.fields.get(&key))
+                {
+                    return val_f32(val);
+                }
+            }
+            0.0
+        };
+        (get("left"), get("top"), get("right"), get("bottom"))
+    }
+
+    /// Record one Canvas call. Returns the value the call should produce
+    /// (Void for draws, Int for save()/getWidth()).
+    pub fn record_canvas_op(&mut self, name: &str, args: &[Value]) -> Value {
+        let canvas = args.first().map(|v| v.as_ref()).unwrap_or(0);
+        let (tx, ty, sx, sy) = self.canvas_transform(canvas);
+        let tf = |x: f32, y: f32| (x * sx + tx, y * sy + ty);
+        let f = |i: usize| args.get(i).map(val_f32).unwrap_or(0.0);
+        let paint_ref = args.last().map(|v| v.as_ref()).unwrap_or(0);
+        let (color, style, text_size, stroke_w) = self.paint_props(paint_ref);
+        match name {
+            "drawColor" => {
+                let c = args.get(1).map(|v| v.as_int() as u32).unwrap_or(0xFF00_0000);
+                self.draw_ops.push(DrawOp::Color(c));
+            }
+            "drawRect" => {
+                let (x1, y1, x2, y2) = if args.len() >= 6 {
+                    (f(1), f(2), f(3), f(4))
+                } else if let Some(r) = args.get(1) {
+                    self.rect_coords(r)
+                } else {
+                    (0.0, 0.0, 0.0, 0.0)
+                };
+                let (x1, y1) = tf(x1, y1);
+                let (x2, y2) = tf(x2, y2);
+                self.draw_ops.push(DrawOp::Rect {
+                    x1, y1, x2, y2, color, style, stroke_width: stroke_w,
+                });
+            }
+            "drawCircle" => {
+                let (cx, cy) = tf(f(1), f(2));
+                self.draw_ops.push(DrawOp::Circle {
+                    cx, cy, r: f(3) * sx, color, style, stroke_width: stroke_w,
+                });
+            }
+            "drawLine" => {
+                let (x1, y1) = tf(f(1), f(2));
+                let (x2, y2) = tf(f(3), f(4));
+                self.draw_ops.push(DrawOp::Line { x1, y1, x2, y2, color, stroke_width: stroke_w });
+            }
+            "drawText" => {
+                let text = args
+                    .get(1)
+                    .and_then(|v| self.string_text(v))
+                    .unwrap_or("")
+                    .to_string();
+                let (x, y) = tf(f(2), f(3));
+                self.draw_ops.push(DrawOp::Text { x, y, text, color, size: text_size * sy });
+            }
+            "drawBitmap" => {
+                let bmp = args.get(1).map(|v| v.as_ref()).unwrap_or(0);
+                let (bw, bh) = self
+                    .obj(bmp)
+                    .map(|o| {
+                        (
+                            o.fields.get("bmp:w").map(|v| v.as_int() as f32).unwrap_or(64.0),
+                            o.fields.get("bmp:h").map(|v| v.as_int() as f32).unwrap_or(64.0),
+                        )
+                    })
+                    .unwrap_or((64.0, 64.0));
+                // (Bitmap, x, y, Paint) or (Bitmap, Rect, Rect, Paint).
+                let (x, y, w, h) = if args.len() >= 4 && args.get(2).map(|v| v.as_ref()).unwrap_or(0) != 0
+                    && matches!(args.get(2), Some(Value::Ref(_)))
+                    && self.string_text(args.get(2).unwrap()).is_none()
+                    && args.len() >= 5
+                {
+                    let (dx, dy, dr, db) = self.rect_coords(args.get(3).unwrap());
+                    (dx, dy, dr - dx, db - dy)
+                } else {
+                    (f(2), f(3), bw, bh)
+                };
+                let (x, y) = tf(x, y);
+                self.draw_ops.push(DrawOp::Bitmap {
+                    x, y, w: w * sx, h: h * sy, color,
+                });
+            }
+            "drawPath" => {
+                let path_ref = args.get(1).map(|v| v.as_ref()).unwrap_or(0);
+                let flat: Vec<f32> = self
+                    .obj(path_ref)
+                    .and_then(|o| o.elems.clone())
+                    .unwrap_or_default()
+                    .iter()
+                    .map(|v| v.as_f32())
+                    .collect();
+                let mut pts = Vec::new();
+                let mut i = 0;
+                while i + 1 < flat.len() {
+                    pts.push(tf(flat[i], flat[i + 1]));
+                    i += 2;
+                }
+                if !pts.is_empty() {
+                    self.draw_ops.push(DrawOp::Path { pts, color, style, stroke_width: stroke_w });
+                }
+            }
+            "drawRoundRect" | "drawOval" => {
+                let (x1, y1, x2, y2) = if args.len() >= 5 {
+                    (f(1), f(2), f(3), f(4))
+                } else if let Some(r) = args.get(1) {
+                    self.rect_coords(r)
+                } else {
+                    (0.0, 0.0, 0.0, 0.0)
+                };
+                let (x1, y1) = tf(x1, y1);
+                let (x2, y2) = tf(x2, y2);
+                self.draw_ops.push(DrawOp::Rect {
+                    x1, y1, x2, y2, color, style, stroke_width: stroke_w,
+                });
+            }
+            "drawArc" => {
+                let (x1, y1, x2, y2) = args
+                    .get(1)
+                    .map(|r| self.rect_coords(r))
+                    .unwrap_or((0.0, 0.0, 0.0, 0.0));
+                let (cx, cy) = tf((x1 + x2) / 2.0, (y1 + y2) / 2.0);
+                self.draw_ops.push(DrawOp::Circle {
+                    cx, cy, r: ((x2 - x1) / 2.0) * sx, color, style, stroke_width: stroke_w,
+                });
+            }
+            "save" => {
+                let n = match self.heap.get_mut(canvas as usize) {
+                    Some(o) => {
+                        let elems = o.elems.get_or_insert_with(Vec::new);
+                        elems.extend([
+                            Value::Float(tx),
+                            Value::Float(ty),
+                            Value::Float(sx),
+                            Value::Float(sy),
+                        ]);
+                        elems.len() / 4
+                    }
+                    None => 0,
+                };
+                return Value::Int(n as i32);
+            }
+            "restore" => {
+                if let Some(o) = self.heap.get_mut(canvas as usize) {
+                    if let Some(elems) = o.elems.as_mut() {
+                        elems.truncate(elems.len().saturating_sub(4));
+                        let n = elems.len();
+                        let vals: Vec<f32> = if n >= 4 {
+                            elems[n - 4..].iter().map(|v| v.as_f32()).collect()
+                        } else {
+                            vec![0.0, 0.0, 1.0, 1.0]
+                        };
+                        o.fields.insert("canvas:tx".into(), Value::Float(vals[0]));
+                        o.fields.insert("canvas:ty".into(), Value::Float(vals[1]));
+                        o.fields.insert("canvas:sx".into(), Value::Float(vals[2]));
+                        o.fields.insert("canvas:sy".into(), Value::Float(vals[3]));
+                    }
+                }
+            }
+            "translate" => {
+                if let Some(o) = self.heap.get_mut(canvas as usize) {
+                    o.fields.insert("canvas:tx".into(), Value::Float(tx + f(1) * sx));
+                    o.fields.insert("canvas:ty".into(), Value::Float(ty + f(2) * sy));
+                }
+            }
+            "scale" => {
+                if let Some(o) = self.heap.get_mut(canvas as usize) {
+                    o.fields.insert("canvas:sx".into(), Value::Float(sx * f(1)));
+                    o.fields.insert(
+                        "canvas:sy".into(),
+                        Value::Float(sy * if args.len() > 2 { f(2) } else { f(1) }),
+                    );
+                }
+            }
+            "getWidth" => {
+                let w = self
+                    .heap
+                    .get(canvas as usize)
+                    .and_then(|o| o.fields.get("canvas:w"))
+                    .map(|v| v.as_int())
+                    .unwrap_or(0);
+                return Value::Int(w);
+            }
+            "getHeight" => {
+                let h = self
+                    .heap
+                    .get(canvas as usize)
+                    .and_then(|o| o.fields.get("canvas:h"))
+                    .map(|v| v.as_int())
+                    .unwrap_or(0);
+                return Value::Int(h);
+            }
+            _ => {}
+        }
+        Value::Void
+    }
+
+    pub fn record_paint_op(&mut self, name: &str, args: &[Value]) -> Value {
+        let recv = args.first().map(|v| v.as_ref()).unwrap_or(0);
+        if recv == 0 || self.obj(recv).is_none() {
+            return Value::Void;
+        }
+        let set = |rt: &mut Runtime, key: &str, v: Value| {
+            if let Some(o) = rt.heap.get_mut(recv as usize) {
+                o.fields.insert(key.to_string(), v);
+            }
+        };
+        match name {
+            "<init>" => {
+                // Paint(Paint copy) — copy modelled props from the source.
+                if let Some(src) = args.get(1).map(|v| v.as_ref()) {
+                    if src != 0 && src as usize != recv as usize {
+                        let fields: Vec<(String, Value)> = self
+                            .obj(src)
+                            .map(|o| {
+                                o.fields
+                                    .iter()
+                                    .filter(|(k, _)| k.starts_with("paint:"))
+                                    .map(|(k, v)| (k.clone(), v.clone()))
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        if let Some(o) = self.heap.get_mut(recv as usize) {
+                            for (k, v) in fields {
+                                o.fields.insert(k, v);
+                            }
+                        }
+                    }
+                }
+            }
+            "setColor" => set(self, "paint:color", args.get(1).cloned().unwrap_or(Value::Int(-16_777_216))),
+            "setARGB" => {
+                let a = args.get(1).map(|v| v.as_int()).unwrap_or(255);
+                let r = args.get(2).map(|v| v.as_int()).unwrap_or(0);
+                let g = args.get(3).map(|v| v.as_int()).unwrap_or(0);
+                let b = args.get(4).map(|v| v.as_int()).unwrap_or(0);
+                set(self, "paint:color", Value::Int((a << 24) | (r << 16) | (g << 8) | b));
+            }
+            "setAlpha" => {
+                let a = args.get(1).map(|v| v.as_int()).unwrap_or(255);
+                let old = self
+                    .heap
+                    .get(recv as usize)
+                    .and_then(|o| o.fields.get("paint:color"))
+                    .map(|v| v.as_int())
+                    .unwrap_or(-16_777_216);
+                set(self, "paint:color", Value::Int((a << 24) | (old & 0x00FF_FFFF)));
+            }
+            "setStyle" => {
+                let ord = args
+                    .get(1)
+                    .and_then(|v| self.obj(v.as_ref()))
+                    .and_then(|o| {
+                        o.value
+                            .clone()
+                            .or_else(|| o.elems.as_ref().and_then(|e| e.get(1).cloned()))
+                    })
+                    .map(|v| v.as_int())
+                    .unwrap_or(0);
+                set(self, "paint:style", Value::Int(ord));
+            }
+            "setTextSize" => set(
+                self,
+                "paint:textSize",
+                Value::Float(args.get(1).map(val_f32).unwrap_or(14.0)),
+            ),
+            "setStrokeWidth" => set(
+                self,
+                "paint:strokeWidth",
+                Value::Float(args.get(1).map(val_f32).unwrap_or(1.0)),
+            ),
+            _ => {}
+        }
+        Value::Void
+    }
+
+    /// MotionEvent accessors/obtain, shared by the builtin path (real
+    /// framework class) and the dispatch override (APKs/tests that bundle
+    /// a stub MotionEvent in their own DEX).
+    pub fn motion_event_op(&mut self, name: &str, args: &[Value]) -> Value {
+        let recv = args.first().map(|v| v.as_ref()).unwrap_or(0);
+        let field = |rt: &Runtime, key: &str, def: Value| -> Value {
+            rt.heap
+                .get(recv as usize)
+                .and_then(|o| o.fields.get(key))
+                .cloned()
+                .unwrap_or(def)
+        };
+        match name {
+            "obtain" => {
+                let src = args
+                    .iter()
+                    .find(|v| matches!(v, Value::Ref(r) if *r != 0))
+                    .cloned();
+                if args.len() == 1 {
+                    if let Some(Value::Ref(s)) = src {
+                        let h = self.new_holder("Landroid/view/MotionEvent;");
+                        let fields = self
+                            .obj(s)
+                            .map(|o| o.fields.clone())
+                            .unwrap_or_default();
+                        if let Some(o) = self.heap.get_mut(h as usize) {
+                            o.fields = fields;
+                        }
+                        return Value::Ref(h);
+                    }
+                }
+                let h = self.new_holder("Landroid/view/MotionEvent;");
+                let action = args.get(3).map(|v| v.as_int()).unwrap_or(0);
+                let x = args.get(4).map(val_f32).unwrap_or(0.0);
+                let y = args.get(5).map(val_f32).unwrap_or(0.0);
+                let down = args.first().map(|v| v.as_long()).unwrap_or(0);
+                if let Some(o) = self.heap.get_mut(h as usize) {
+                    o.fields.insert("me:action".into(), Value::Int(action));
+                    o.fields.insert("me:x".into(), Value::Float(x));
+                    o.fields.insert("me:y".into(), Value::Float(y));
+                    o.fields.insert("me:down".into(), Value::Long(down));
+                }
+                Value::Ref(h)
+            }
+            "getAction" | "getActionMasked" => field(self, "me:action", Value::Int(0)),
+            "getX" => field(self, "me:x", Value::Float(0.0)),
+            "getY" => field(self, "me:y", Value::Float(0.0)),
+            "getDownTime" | "getEventTime" => field(self, "me:down", Value::Long(0)),
+            "getPressure" => Value::Float(1.0),
+            "getPointerCount" => Value::Int(1),
+            _ => Value::Void,
+        }
+    }
+
+    pub fn record_path_op(&mut self, name: &str, args: &[Value]) -> Value {
+        let recv = args.first().map(|v| v.as_ref()).unwrap_or(0);
+        if recv == 0 || self.obj(recv).is_none() {
+            return Value::Void;
+        }
+        let f = |i: usize| args.get(i).map(val_f32).unwrap_or(0.0);
+        let push_pts = |rt: &mut Runtime, pts: &[(f32, f32)]| {
+            if let Some(o) = rt.heap.get_mut(recv as usize) {
+                let elems = o.elems.get_or_insert_with(Vec::new);
+                for (x, y) in pts {
+                    elems.push(Value::Float(*x));
+                    elems.push(Value::Float(*y));
+                }
+            }
+        };
+        match name {
+            "moveTo" | "lineTo" => push_pts(self, &[(f(1), f(2))]),
+            "quadTo" => push_pts(self, &[(f(1), f(2)), (f(3), f(4))]),
+            "cubicTo" => push_pts(self, &[(f(1), f(2)), (f(3), f(4)), (f(5), f(6))]),
+            "rMoveTo" | "rLineTo" => {
+                let last: (f32, f32) = self
+                    .obj(recv)
+                    .and_then(|o| o.elems.clone())
+                    .map(|e| {
+                        let n = e.len();
+                        if n >= 2 {
+                            (e[n - 2].as_f32(), e[n - 1].as_f32())
+                        } else {
+                            (0.0, 0.0)
+                        }
+                    })
+                    .unwrap_or((0.0, 0.0));
+                push_pts(self, &[(last.0 + f(1), last.1 + f(2))]);
+            }
+            "addRect" => {
+                let (x1, y1, x2, y2) = if args.len() >= 5 {
+                    (f(1), f(2), f(3), f(4))
+                } else if let Some(r) = args.get(1) {
+                    self.rect_coords(r)
+                } else {
+                    (0.0, 0.0, 0.0, 0.0)
+                };
+                push_pts(self, &[(x1, y1), (x2, y1), (x2, y2), (x1, y2), (x1, y1)]);
+            }
+            "addCircle" => {
+                let (cx, cy, r) = (f(1), f(2), f(3));
+                push_pts(
+                    self,
+                    &[(cx - r, cy), (cx, cy - r), (cx + r, cy), (cx, cy + r), (cx - r, cy)],
+                );
+            }
+            "reset" => {
+                if let Some(o) = self.heap.get_mut(recv as usize) {
+                    o.elems = Some(Vec::new());
+                }
+            }
+            "close" => {
+                let first: Option<(f32, f32)> = self.obj(recv).and_then(|o| {
+                    o.elems.as_ref().and_then(|e| {
+                        if e.len() >= 2 {
+                            Some((e[0].as_f32(), e[1].as_f32()))
+                        } else {
+                            None
+                        }
+                    })
+                });
+                if let Some(p) = first {
+                    push_pts(self, &[p]);
+                }
+            }
+            _ => {}
+        }
+        Value::Void
+    }
+
+    fn run_runnable_slice(&mut self, r: u32, budget: u64) -> bool {
+        let Some((dex, ci)) = self.obj(r).map(|o| (o.dex, o.class_idx)) else {
+            return true;
+        };
+        let Some((d, enc, m)) = self.lookup(dex, ci, "run", None) else {
+            return true;
+        };
+        if enc.code_off == 0 {
+            return true;
+        }
+        self.step_deadline = STEPS.load(Ordering::Relaxed) + budget;
+        let res = self.exec_resolved(d, enc, m, vec![Value::Ref(r)], 0);
+        self.step_deadline = 0;
+        !matches!(res, Err(Trap::Fatal(ref msg)) if msg == "__apknative_slice__")
+    }
+
+    fn call_view_slice(&mut self, view: u32, name: &str, sig: &str, args: Vec<Value>, budget: u64) -> Option<Value> {
+        let (dex, ci) = self.obj(view).map(|o| (o.dex, o.class_idx))?;
+        let (d, enc, m) = self.lookup(dex, ci, name, Some(sig))?;
+        if enc.code_off == 0 {
+            return None;
+        }
+        self.step_deadline = STEPS.load(Ordering::Relaxed) + budget;
+        let res = self.exec_resolved(d, enc, m, args, 0);
+        self.step_deadline = 0;
+        match res {
+            Ok(v) => Some(v),
+            Err(Trap::Fatal(ref msg)) if msg == "__apknative_slice__" => None,
+            Err(t) => {
+                eprintln!("apknative: {name} failed: {}", self.trap_text(t));
+                None
+            }
+        }
+    }
+
+    /// The view to draw/touch: the Activity's content view if it is a real
+    /// View object, else the most recently allocated View-family object
+    /// with an app-defined onDraw (custom game views allocate late).
+    pub fn playable_view(&mut self) -> Option<u32> {
+        if self.playable_view != 0 && self.obj(self.playable_view).is_some() {
+            return Some(self.playable_view);
+        }
+        if self.activity != 0 {
+            if let Some(v) = self
+                .obj(self.activity)
+                .and_then(|o| o.fields.get("activity:contentView"))
+                .map(|v| v.as_ref())
+                .filter(|&r| r != 0)
+            {
+                if self.is_instance_named(v, "Landroid/view/View;") {
+                    self.playable_view = v;
+                    return Some(v);
+                }
+            }
+        }
+        for idx in (0..self.heap.len()).rev() {
+            let r = idx as u32;
+            let Some(o) = self.obj(r) else { continue };
+            if o.string.is_some() {
+                continue;
+            }
+            if !self.is_instance_named(r, "Landroid/view/View;") {
+                continue;
+            }
+            let (dex, ci) = (o.dex, o.class_idx);
+            if let Some((_, enc, _)) = self.lookup(dex, ci, "onDraw", Some("(Landroid/graphics/Canvas;)V")) {
+                if enc.code_off != 0 {
+                    self.playable_view = r;
+                    return Some(r);
+                }
+            }
+            // GLSurfaceView with a captured renderer is also playable.
+            if self
+                .obj(r)
+                .map(|o| o.fields.contains_key("gl:renderer"))
+                .unwrap_or(false)
+            {
+                self.playable_view = r;
+                return Some(r);
+            }
+        }
+        None
+    }
+
+    fn collect_views(&self, root: u32) -> Vec<u32> {
+        let mut out = Vec::new();
+        let mut stack = vec![root];
+        let mut seen = HashSet::new();
+        while let Some(v) = stack.pop() {
+            if v == 0 || !seen.insert(v) || out.len() >= 128 {
+                continue;
+            }
+            out.push(v);
+            if let Some(o) = self.obj(v) {
+                if let Some(elems) = &o.elems {
+                    for e in elems.iter().rev() {
+                        let c = e.as_ref();
+                        if c != 0 {
+                            stack.push(c);
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// One game frame: pump Handler/Thread slices (bounded), then draw the
+    /// view tree into the recording Canvas and return the ops. `budget` is
+    /// interpreter steps per slice — game loops restart from their top on
+    /// slice exhaustion (callee frames unwind), but heap state persists,
+    /// so simulation still advances frame to frame.
+    pub fn frame(&mut self, width: i32, height: i32, budget: u64) -> Vec<DrawOp> {
+        self.frame_index += 1;
+        // Handler queue (due runnables only).
+        let mut guard = 0;
+        while guard < 10_000 {
+            let due = self
+                .posted_runnables
+                .front()
+                .map(|(_, d)| *d <= self.frame_index)
+                .unwrap_or(false);
+            if !due {
+                break;
+            }
+            let (r, _) = self.posted_runnables.pop_front().unwrap();
+            guard += 1;
+            if !self.run_runnable_slice(r, budget) {
+                self.posted_runnables.push_front((r, self.frame_index));
+                break;
+            }
+        }
+        // Thread/Executor runnables: one slice each this frame.
+        let mut n = self.spawned_runnables.len();
+        while n > 0 {
+            n -= 1;
+            let Some(r) = self.spawned_runnables.pop_front() else {
+                break;
+            };
+            if !self.run_runnable_slice(r, budget) {
+                self.spawned_runnables.push_back(r);
+            }
+        }
+        self.drain_queue();
+
+        let Some(view) = self.playable_view() else {
+            return Vec::new();
+        };
+        if let Some(o) = self.heap.get_mut(view as usize) {
+            o.fields.insert("view:w".into(), Value::Int(width));
+            o.fields.insert("view:h".into(), Value::Int(height));
+        }
+        // GLSurfaceView path: pump the renderer's callbacks.
+        let renderer = self
+            .obj(view)
+            .and_then(|o| o.fields.get("gl:renderer"))
+            .map(|v| v.as_ref())
+            .filter(|&r| r != 0);
+        if let Some(renderer) = renderer {
+            let gl = self.new_holder("Landroid/opengl/GL10;");
+            let cfg = self.new_holder("Landroid/opengl/EGLConfig;");
+            if !self.gl_sized.contains(&view) {
+                self.gl_sized.insert(view);
+                self.call_view_slice(renderer, "onSurfaceCreated", "(Landroid/opengl/GL10;Landroid/opengl/EGLConfig;)V", vec![Value::Ref(renderer), Value::Ref(gl), Value::Ref(cfg)], budget);
+                self.call_view_slice(renderer, "onSurfaceChanged", "(Landroid/opengl/GL10;II)V", vec![Value::Ref(renderer), Value::Ref(gl), Value::Int(width), Value::Int(height)], budget);
+            }
+            self.call_view_slice(renderer, "onDrawFrame", "(Landroid/opengl/GL10;)V", vec![Value::Ref(renderer), Value::Ref(gl)], budget);
+            return std::mem::take(&mut self.draw_ops);
+        }
+        self.draw_ops.clear();
+        let canvas = self.canvas_obj();
+        if let Some(o) = self.heap.get_mut(canvas as usize) {
+            o.fields.insert("canvas:w".into(), Value::Int(width));
+            o.fields.insert("canvas:h".into(), Value::Int(height));
+            o.fields.insert("canvas:tx".into(), Value::Float(0.0));
+            o.fields.insert("canvas:ty".into(), Value::Float(0.0));
+            o.fields.insert("canvas:sx".into(), Value::Float(1.0));
+            o.fields.insert("canvas:sy".into(), Value::Float(1.0));
+            o.elems = Some(Vec::new());
+        }
+        for v in self.collect_views(view) {
+            if !self.sized_views.contains(&v) {
+                self.sized_views.insert(v);
+                let _ = self.call_view_slice(v, "onSizeChanged", "(IIII)V", vec![Value::Ref(v), Value::Int(width), Value::Int(height), Value::Int(0), Value::Int(0)], budget);
+            }
+            let _ = self.call_view_slice(v, "onDraw", "(Landroid/graphics/Canvas;)V", vec![Value::Ref(v), Value::Ref(canvas)], budget);
+        }
+        std::mem::take(&mut self.draw_ops)
+    }
+
+    /// Dispatch a touch (action: 0 down, 1 up, 2 move) to the playable
+    /// view's onTouchEvent, falling back to performClick on down.
+    pub fn dispatch_touch(&mut self, x: f32, y: f32, action: i32) -> bool {
+        let Some(view) = self.playable_view() else {
+            return false;
+        };
+        let ev = self.new_holder("Landroid/view/MotionEvent;");
+        if let Some(o) = self.heap.get_mut(ev as usize) {
+            o.fields.insert("me:action".into(), Value::Int(action));
+            o.fields.insert("me:x".into(), Value::Float(x));
+            o.fields.insert("me:y".into(), Value::Float(y));
+            o.fields.insert("me:down".into(), Value::Long((self.frame_index * 16) as i64));
+        }
+        if let Some(v) = self.call_view_slice(view, "onTouchEvent", "(Landroid/view/MotionEvent;)Z", vec![Value::Ref(view), Value::Ref(ev)], 50_000) {
+            if v.as_int() != 0 {
+                return true;
+            }
+        }
+        if action == 0 {
+            let _ = self.call_view_slice(view, "performClick", "()V", vec![Value::Ref(view)], 50_000);
+        }
+        false
     }
 
     /// The APK's `assets/` tree, keyed by name inside it.
@@ -2719,7 +3484,11 @@ pub fn has_class(&self, name: &str) -> bool {
         }
 
         while pc < insns.len() {
-            if STEPS.fetch_add(1, Ordering::Relaxed) >= max_steps() {
+            let step_no = STEPS.fetch_add(1, Ordering::Relaxed);
+            if self.step_deadline != 0 && step_no >= self.step_deadline {
+                return Err(Trap::Fatal("__apknative_slice__".into()));
+            }
+            if step_no >= max_steps() {
                 return Err(Trap::Fatal(format!(
                     "step budget exhausted ({}); the app is waiting on a frame \
                      clock that does not exist",
@@ -3135,25 +3904,38 @@ pub fn has_class(&self, name: &str) -> bool {
                     }
                 }
                 0x2d..=0x31 => {
-                    // cmpl-float/cmpg-float/cmpl-double/cmpg-double/cmp-long
-                    let a = ((unit >> 8) & 0x0f) as usize;
-                    let b = ((unit >> 12) & 0x0f) as usize;
-                    let x = reg!(a).as_long();
-                    let y = reg!(b).as_long();
-                    let c = if x < y {
-                        -1
-                    } else if x == y {
-                        0
-                    } else {
-                        1
-                    };
-                    // The g-variants map NaN to 1, the l-variants to -1.
-                    let c = if matches!(op, 0x2d | 0x2f) {
-                        c
-                    } else if matches!(op, 0x2e | 0x30) && c == 0 {
-                        0
-                    } else {
-                        c
+                    // cmpl-float/cmpg-float/cmpl-double/cmpg-double/cmp-long.
+                    // Float/double operands arrive as bit patterns in
+                    // Int/Long registers (no float const load exists), so
+                    // reinterpret — comparing them as longs ordered every
+                    // pair wrong. NaN: l-variants -1, g-variants +1.
+                    // cmp-xxx vAA, vBB, vCC (23x, byte fields like the
+                    // arith/aget arms): dest is the full second byte, BB
+                    // is the low byte of unit 2, CC the high byte.
+                    let a = aa;
+                    let b = (insns[pc + 1] & 0xff) as usize;
+                    let c_reg = (insns[pc + 1] >> 8) as usize;
+                    let c = match op {
+                        0x31 => {
+                            let (x, y) = (reg!(b).as_long(), reg!(c_reg).as_long());
+                            (x > y) as i32 - (x < y) as i32
+                        }
+                        0x2d | 0x2e => {
+                            let (x, y) = (val_f32(&reg!(b)), val_f32(&reg!(c_reg)));
+                            if x.is_nan() || y.is_nan() {
+                                if op == 0x2d { -1 } else { 1 }
+                            } else {
+                                (x > y) as i32 - (x < y) as i32
+                            }
+                        }
+                        _ => {
+                            let (x, y) = (val_f64(&reg!(b)), val_f64(&reg!(c_reg)));
+                            if x.is_nan() || y.is_nan() {
+                                if op == 0x2f { -1 } else { 1 }
+                            } else {
+                                (x > y) as i32 - (x < y) as i32
+                            }
+                        }
                     };
                     setreg!(a, Value::Int(c));
                 }
@@ -3306,18 +4088,18 @@ pub fn has_class(&self, name: &str) -> bool {
             0x8d => Value::Int(x.as_int() as i8 as i32),   // int-to-byte
             0x8e => Value::Int(x.as_int() as u16 as i32),  // int-to-char
             0x8f => Value::Int(x.as_int() as i16 as i32),  // int-to-short
-            0x7f => Value::Float(-x.as_f32()),             // neg-float
-            0x80 => Value::Double(-x.as_f64()),            // neg-double
+            0x7f => Value::Float(-val_f32(&x)),            // neg-float
+            0x80 => Value::Double(-val_f64(&x)),           // neg-double
             0x82 => Value::Float(x.as_int() as f32),       // int-to-float
             0x83 => Value::Double(x.as_int() as f64),      // int-to-double
             0x85 => Value::Float(x.as_long() as f32),      // long-to-float
             0x86 => Value::Double(x.as_long() as f64),     // long-to-double
-            0x87 => Value::Int(x.as_f32() as i32),         // float-to-int
-            0x88 => Value::Long(x.as_f32() as i64),        // float-to-long
-            0x89 => Value::Double(x.as_f32() as f64),      // float-to-double
-            0x8a => Value::Int(x.as_f64() as i32),         // double-to-int
-            0x8b => Value::Long(x.as_f64() as i64),        // double-to-long
-            0x8c => Value::Float(x.as_f64() as f32),       // double-to-float
+            0x87 => Value::Int(val_f32(&x) as i32),        // float-to-int
+            0x88 => Value::Long(val_f32(&x) as i64),       // float-to-long
+            0x89 => Value::Double(val_f32(&x) as f64),     // float-to-double
+            0x8a => Value::Int(val_f64(&x) as i32),        // double-to-int
+            0x8b => Value::Long(val_f64(&x) as i64),       // double-to-long
+            0x8c => Value::Float(val_f64(&x) as f32),      // double-to-float
             _ => x,
         }
     }
@@ -3351,7 +4133,7 @@ fn switch_payload(insns: &[u16], pc: usize) -> Option<usize> {
 /// so any expression that mixed in a float died on an unimplemented opcode.
 fn arith_fp(&self, op: u8, x: Value, y: Value, is_double: bool) -> Value {
     if is_double {
-        let (a, b) = (x.as_f64(), y.as_f64());
+        let (a, b) = (val_f64(&x), val_f64(&y));
         let r = match op {
             0xab | 0xcb => a + b,
             0xac | 0xcc => a - b,
@@ -3362,7 +4144,7 @@ fn arith_fp(&self, op: u8, x: Value, y: Value, is_double: bool) -> Value {
         };
         Value::Double(r)
     } else {
-        let (a, b) = (x.as_f32(), y.as_f32());
+        let (a, b) = (val_f32(&x), val_f32(&y));
         let r = match op {
             0xa6 | 0xc6 => a + b,
             0xa7 | 0xc7 => a - b,
@@ -3487,6 +4269,37 @@ fn arith(&self, op: u8, x: Value, y: Value, is_long: bool) -> Value {
     /// real code and fail, so they are intercepted here instead.
     fn framework_override(&mut self, class: &str, name: &str, args: &[Value]) -> Option<Value> {
         let r = match (class, name) {
+            // Canvas/Paint/Path recording wins over any bundled stub class:
+            // draw calls become DrawOps for the GUI painter / PNG rasterizer.
+            _ if class == "android/graphics/Canvas" => self.record_canvas_op(name, args),
+            _ if class == "android/view/MotionEvent" => self.motion_event_op(name, args),
+            _ if class == "android/graphics/Paint" => self.record_paint_op(name, args),
+            _ if class == "android/graphics/Path" => self.record_path_op(name, args),
+            _ if matches!(name, "getWidth" | "getHeight" | "getLeft" | "getTop" | "getRight" | "getBottom")
+                && self.is_instance_named(
+                    args.first().map(|v| v.as_ref()).unwrap_or(0),
+                    "Landroid/view/View;",
+                ) =>
+            {
+                let recv = args.first().map(|v| v.as_ref()).unwrap_or(0);
+                let get = |key: &str| {
+                    self.heap
+                        .get(recv as usize)
+                        .and_then(|o| o.fields.get(key))
+                        .map(|v| v.as_int())
+                        .unwrap_or(0)
+                };
+                let x = get("view:x");
+                let y = get("view:y");
+                Value::Int(match name {
+                    "getWidth" => get("view:w"),
+                    "getHeight" => get("view:h"),
+                    "getLeft" => x,
+                    "getTop" => y,
+                    "getRight" => x + get("view:w"),
+                    _ => y + get("view:h"),
+                })
+            }
             ("androidx/lifecycle/LifecycleOwner", "getLifecycle") => {
                 Value::Ref(self.new_holder("Landroidx/lifecycle/Lifecycle;"))
             }
@@ -4534,7 +5347,7 @@ fn arith(&self, op: u8, x: Value, y: Value, is_long: bool) -> Value {
 /// Stubbed framework methods return null or placeholder values, so the app's
 /// own code will happily dereference something we never allocated. Returning
 /// `None` lets execution degrade instead of aborting the process.
-fn obj(&self, r: u32) -> Option<&Object> {
+pub fn obj(&self, r: u32) -> Option<&Object> {
     if r == 0 || r as usize >= self.heap.len() {
         return None;
     }
@@ -4891,9 +5704,24 @@ fn obj(&self, r: u32) -> Option<&Object> {
         if cdot == "java.io.Closeable" && name == "close" {
             return Ok(Value::Void);
         }
-        if cdot == "java.lang.Thread" && (name == "start" || name == "setDaemon") {
-            // One thread, and it is this one: starting another has nowhere
-            // to run, so the runnable simply does not execute.
+        if cdot == "java.lang.Thread" && name == "setDaemon" {
+            return Ok(Value::Void);
+        }
+        if cdot == "java.lang.Thread" && name == "start" {
+            // Queue the target for the frame pump: game loops and worker
+            // threads get cooperative slices in frame() instead of being
+            // dropped (or, worse, run to completion synchronously).
+            let recv = args.first().map(|v| v.as_ref()).unwrap_or(0);
+            let target = self
+                .heap
+                .get(recv as usize)
+                .and_then(|o| o.fields.get("thread:target"))
+                .map(|v| v.as_ref())
+                .filter(|&r| r != 0)
+                .unwrap_or(recv);
+            if target != 0 {
+                self.spawned_runnables.push_back(target);
+            }
             return Ok(Value::Void);
         }
         if cdot == "java.lang.Throwable" && name == "getStackTrace" {
@@ -5205,7 +6033,14 @@ fn obj(&self, r: u32) -> Option<&Object> {
         if cdot == "android.os.Handler" && (name == "post" || name == "postDelayed") {
             if let Some(r) = args.get(1).map(|v| v.as_ref()) {
                 if r != 0 {
-                    self.posted_runnables.push_back(r);
+                    let delay_ms = if name == "postDelayed" {
+                        args.get(2).map(|v| v.as_long()).unwrap_or(0)
+                    } else {
+                        0
+                    };
+                    let due = self.frame_index
+                        + ((delay_ms / 16).max(0) as u64).max(if delay_ms > 0 { 1 } else { 0 });
+                    self.posted_runnables.push_back((r, due));
                 }
             }
             return Ok(Value::Int(1));
@@ -6020,6 +6855,390 @@ fn obj(&self, r: u32) -> Option<&Object> {
             return Ok(self.service("Landroid/content/pm/PackageManager;"));
         }
 
+        if cdot == "java.util.concurrent.Executors" && name.starts_with("new") {
+            let h = self.new_holder("Ljava/util/concurrent/ExecutorService;");
+            return Ok(Value::Ref(h));
+        }
+        if (name == "execute" || name == "submit")
+            && (class.contains("Executor") || cdot.contains("Executor"))
+        {
+            if let Some(r) = args.get(1).map(|v| v.as_ref()) {
+                if r != 0 {
+                    self.spawned_runnables.push_back(r);
+                }
+            }
+            if name == "submit" {
+                let f = self.new_holder("Ljava/util/concurrent/Future;");
+                return Ok(Value::Ref(f));
+            }
+            return Ok(Value::Void);
+        }
+        // ---- games: MotionEvent / Bitmap / nio buffers / GL surface ----
+        if cdot == "android.view.MotionEvent" {
+            return Ok(self.motion_event_op(&name, &args));
+        }
+        if cdot == "android.graphics.Bitmap" {
+            match name.as_str() {
+                "createBitmap" => {
+                    let ints: Vec<i32> = args
+                        .iter()
+                        .filter_map(|v| match v {
+                            Value::Int(i) => Some(*i),
+                            _ => None,
+                        })
+                        .collect();
+                    let (w, h) = if ints.len() >= 2 {
+                        (ints[0].max(0), ints[1].max(0))
+                    } else {
+                        (64, 64)
+                    };
+                    let holder = self.new_holder("Landroid/graphics/Bitmap;");
+                    if let Some(o) = self.heap.get_mut(holder as usize) {
+                        o.fields.insert("bmp:w".into(), Value::Int(w));
+                        o.fields.insert("bmp:h".into(), Value::Int(h));
+                    }
+                    return Ok(Value::Ref(holder));
+                }
+                "getWidth" => {
+                    let recv = args.first().map(|v| v.as_ref()).unwrap_or(0);
+                    let v = self
+                        .heap
+                        .get(recv as usize)
+                        .and_then(|o| o.fields.get("bmp:w"))
+                        .cloned()
+                        .unwrap_or(Value::Int(0));
+                    return Ok(v);
+                }
+                "getHeight" => {
+                    let recv = args.first().map(|v| v.as_ref()).unwrap_or(0);
+                    let v = self
+                        .heap
+                        .get(recv as usize)
+                        .and_then(|o| o.fields.get("bmp:h"))
+                        .cloned()
+                        .unwrap_or(Value::Int(0));
+                    return Ok(v);
+                }
+                "recycle" => return Ok(Value::Void),
+                "getPixel" => return Ok(Value::Int(-16_777_216)),
+                _ => {}
+            }
+        }
+        if matches!(
+            class.as_str(),
+            "java/nio/FloatBuffer"
+                | "java/nio/ByteBuffer"
+                | "java/nio/IntBuffer"
+                | "java/nio/ShortBuffer"
+                | "java/nio/CharBuffer"
+                | "java/nio/DoubleBuffer"
+                | "java/nio/LongBuffer"
+        ) {
+            let desc = format!("L{class};");
+            match name.as_str() {
+                "wrap" => {
+                    let src = args.first().map(|v| v.as_ref()).unwrap_or(0);
+                    let elems = self
+                        .obj(src)
+                        .and_then(|o| o.elems.clone())
+                        .unwrap_or_default();
+                    let h = self.new_holder(&desc);
+                    self.heap[h as usize].elems = Some(elems);
+                    return Ok(Value::Ref(h));
+                }
+                "allocate" => {
+                    let cap = args.first().map(|v| v.as_int()).unwrap_or(0).max(0) as usize;
+                    let h = self.new_holder(&desc);
+                    self.heap[h as usize].elems =
+                        Some(vec![Value::Float(0.0); cap]);
+                    return Ok(Value::Ref(h));
+                }
+                "put" => {
+                    let recv = args.first().map(|v| v.as_ref()).unwrap_or(0);
+                    let vals: Vec<Value> = match args.get(1) {
+                        Some(Value::Ref(r)) => self
+                            .obj(*r)
+                            .and_then(|o| o.elems.clone())
+                            .unwrap_or_default(),
+                        Some(v) => vec![v.clone()],
+                        None => vec![],
+                    };
+                    if let Some(o) = self.heap.get_mut(recv as usize) {
+                        let elems = o.elems.get_or_insert_with(Vec::new);
+                        elems.extend(vals);
+                    }
+                    return Ok(Value::Ref(recv));
+                }
+                "get" => {
+                    let recv = args.first().map(|v| v.as_ref()).unwrap_or(0);
+                    if let Some(Value::Ref(arr)) = args.get(1) {
+                        let data = self
+                            .obj(recv)
+                            .and_then(|o| o.elems.clone())
+                            .unwrap_or_default();
+                        if let Some(o) = self.heap.get_mut(*arr as usize) {
+                            if let Some(elems) = o.elems.as_mut() {
+                                for (i, v) in data.iter().enumerate().take(elems.len()) {
+                                    elems[i] = v.clone();
+                                }
+                            }
+                        }
+                        return Ok(Value::Ref(recv));
+                    }
+                    let v = self
+                        .obj(recv)
+                        .and_then(|o| o.elems.as_ref())
+                        .and_then(|e| e.first().cloned())
+                        .unwrap_or(Value::Float(0.0));
+                    return Ok(v);
+                }
+                "remaining" | "capacity" | "limit" => {
+                    let recv = args.first().map(|v| v.as_ref()).unwrap_or(0);
+                    let n = self
+                        .obj(recv)
+                        .and_then(|o| o.elems.as_ref())
+                        .map(|e| e.len() as i32)
+                        .unwrap_or(0);
+                    return Ok(Value::Int(n));
+                }
+                "position" => return Ok(Value::Int(0)),
+                "flip" | "rewind" | "clear" | "compact" => {
+                    return Ok(args.first().cloned().unwrap_or(Value::Ref(0)))
+                }
+                "hasRemaining" => {
+                    let recv = args.first().map(|v| v.as_ref()).unwrap_or(0);
+                    let n = self
+                        .obj(recv)
+                        .and_then(|o| o.elems.as_ref())
+                        .map(|e| !e.is_empty())
+                        .unwrap_or(false);
+                    return Ok(Value::Int(i32::from(n)));
+                }
+                _ => {}
+            }
+        }
+        if cdot == "android.opengl.GLSurfaceView" {
+            let recv = args.first().map(|v| v.as_ref()).unwrap_or(0);
+            match name.as_str() {
+                "setRenderer" => {
+                    if let Some(r) = args.get(1).cloned() {
+                        if let Some(o) = self.heap.get_mut(recv as usize) {
+                            o.fields.insert("gl:renderer".into(), r);
+                        }
+                    }
+                    return Ok(Value::Void);
+                }
+                "queueEvent" => {
+                    if let Some(r) = args.get(1).map(|v| v.as_ref()) {
+                        if r != 0 {
+                            self.spawned_runnables.push_back(r);
+                        }
+                    }
+                    return Ok(Value::Void);
+                }
+                "setEGLContextClientVersion" | "setEGLConfigChooser"
+                | "setRenderMode" | "requestRender" | "onResume" | "onPause" => {
+                    return Ok(Value::Void)
+                }
+                _ => {}
+            }
+        }
+        if cdot.starts_with("android.opengl.") {
+            match name.as_str() {
+                "glClearColor" => {
+                    let ch = |i: usize| {
+                        (args.get(i).map(|v| v.as_f32()).unwrap_or(0.0).clamp(0.0, 1.0) * 255.0)
+                            as u32
+                    };
+                    self.gl_clear_color = (ch(1) << 24) | (ch(2) << 16) | (ch(3) << 8) | ch(4);
+                    return Ok(Value::Void);
+                }
+                "glClear" => {
+                    let mask = args.get(1).map(|v| v.as_int()).unwrap_or(0);
+                    if mask & 0x4000 != 0 {
+                        self.draw_ops.push(DrawOp::Color(self.gl_clear_color));
+                    }
+                    return Ok(Value::Void);
+                }
+                "glPointSize" => {
+                    self.gl_point_size = args.get(1).map(|v| v.as_f32()).unwrap_or(2.0);
+                    return Ok(Value::Void);
+                }
+                "glViewport" => return Ok(Value::Void),
+                "glGenBuffers" | "glGenTextures" | "glGenFramebuffers"
+                | "glGenVertexArrays" => {
+                    let n = args.first().map(|v| v.as_int()).unwrap_or(0).max(0) as usize;
+                    if let Some(Value::Ref(arr)) = args.get(1) {
+                        let base = self.gl_next_handle;
+                        self.gl_next_handle += n as i32;
+                        if let Some(o) = self.heap.get_mut(*arr as usize) {
+                            if let Some(elems) = o.elems.as_mut() {
+                                for (i, e) in elems.iter_mut().enumerate().take(n) {
+                                    *e = Value::Int(base + i as i32);
+                                }
+                            }
+                        }
+                    }
+                    return Ok(Value::Void);
+                }
+                "glBindBuffer" => {
+                    // (target, buffer)
+                    if args.get(1).map(|v| v.as_int()).unwrap_or(0) == 0x8892 {
+                        self.gl_bound_buffer = args.get(2).map(|v| v.as_int()).unwrap_or(0);
+                    }
+                    return Ok(Value::Void);
+                }
+                "glBufferData" => {
+                    // (target, size|data, usage) or (target, FloatBuffer, usage)
+                    let data: Vec<f32> = match args.get(2) {
+                        Some(Value::Ref(r)) => self
+                            .obj(*r)
+                            .and_then(|o| o.elems.clone())
+                            .unwrap_or_default()
+                            .iter()
+                            .map(|v| v.as_f32())
+                            .collect(),
+                        _ => Vec::new(),
+                    };
+                    if self.gl_bound_buffer != 0 {
+                        self.gl_buffers.insert(self.gl_bound_buffer, data);
+                    }
+                    return Ok(Value::Void);
+                }
+                "glBufferSubData" => return Ok(Value::Void),
+                "glVertexAttribPointer" => {
+                    // (index, size, type, normalized, stride, buffer|offset)
+                    let index = args.first().map(|v| v.as_int()).unwrap_or(0);
+                    let size = args.get(1).map(|v| v.as_int()).unwrap_or(4).max(0) as usize;
+                    let stride = args.get(4).map(|v| v.as_int()).unwrap_or(0).max(0) as usize;
+                    let (buf_handle, offset) = match args.get(5) {
+                        Some(Value::Ref(r)) if *r != 0 => {
+                            let data: Vec<f32> = self
+                                .obj(*r)
+                                .and_then(|o| o.elems.clone())
+                                .unwrap_or_default()
+                                .iter()
+                                .map(|v| v.as_f32())
+                                .collect();
+                            self.gl_buffers.insert(*r as i32, data);
+                            (*r as i32, 0usize)
+                        }
+                        Some(v) => (self.gl_bound_buffer, v.as_int().max(0) as usize),
+                        None => (self.gl_bound_buffer, 0),
+                    };
+                    self.gl_attribs.insert(index, (buf_handle, size, stride, offset));
+                    return Ok(Value::Void);
+                }
+                "glEnableVertexAttribArray" | "glDisableVertexAttribArray"
+                | "glEnable" | "glDisable" | "glDepthFunc" | "glBlendFunc"
+                | "glActiveTexture" | "glBindTexture" | "glTexImage2D"
+                | "glTexParameteri" | "glTexParameterf" | "glUseProgram"
+                | "glDeleteBuffers" | "glDeleteTextures" | "glFinish"
+                | "glFlush" | "glHint" => {
+                    return Ok(Value::Void)
+                }
+                "glUniform4f" => {
+                    let loc = args.first().map(|v| v.as_int()).unwrap_or(0);
+                    self.gl_uniforms.insert(
+                        loc,
+                        (
+                            args.get(1).map(|v| v.as_f32()).unwrap_or(0.0),
+                            args.get(2).map(|v| v.as_f32()).unwrap_or(0.0),
+                            args.get(3).map(|v| v.as_f32()).unwrap_or(0.0),
+                            args.get(4).map(|v| v.as_f32()).unwrap_or(1.0),
+                        ),
+                    );
+                    return Ok(Value::Void);
+                }
+                "glUniform1f" | "glUniform2f" | "glUniform3f" | "glUniform4fv"
+                | "glUniformMatrix4fv" | "glUniformMatrix3fv" | "glUniform1i"
+                | "glUniform2i" | "glUniform3i" | "glUniform4i" => {
+                    return Ok(Value::Void)
+                }
+                "glCreateShader" | "glCreateProgram" => {
+                    let h = self.gl_next_handle;
+                    self.gl_next_handle += 1;
+                    return Ok(Value::Int(h));
+                }
+                "glShaderSource" | "glCompileShader" | "glLinkProgram"
+                | "glAttachShader" | "glDetachShader" | "glValidateProgram" => {
+                    return Ok(Value::Void)
+                }
+                "glGetShaderiv" | "glGetProgramiv" => {
+                    if let Some(Value::Ref(arr)) = args.get(2) {
+                        if let Some(o) = self.heap.get_mut(*arr as usize) {
+                            if let Some(elems) = o.elems.as_mut() {
+                                if let Some(first) = elems.first_mut() {
+                                    *first = Value::Int(1);
+                                }
+                            }
+                        }
+                    }
+                    return Ok(Value::Void);
+                }
+                "glGetUniformLocation" => {
+                    let n = args
+                        .get(1)
+                        .and_then(|v| self.string_text(v))
+                        .unwrap_or("");
+                    let h: i32 = n.bytes().map(|b| b as i32).sum::<i32>() % 997 + 1;
+                    return Ok(Value::Int(h));
+                }
+                "glGetAttribLocation" => {
+                    let n = args
+                        .get(1)
+                        .and_then(|v| self.string_text(v))
+                        .unwrap_or("");
+                    let h: i32 = n.bytes().map(|b| b as i32).sum::<i32>() % 997 + 1001;
+                    return Ok(Value::Int(h));
+                }
+                "glGetError" => return Ok(Value::Int(0)),
+                "glDrawArrays" | "glDrawElements" => {
+                    let mode = args.first().map(|v| v.as_int()).unwrap_or(4);
+                    let count = if name == "glDrawArrays" {
+                        args.get(3).map(|v| v.as_int()).unwrap_or(0)
+                    } else {
+                        args.get(1).map(|v| v.as_int()).unwrap_or(0)
+                    };
+                    let (buf_handle, size, stride, offset) = self
+                        .gl_attribs
+                        .get(&0)
+                        .copied()
+                        .unwrap_or((self.gl_bound_buffer, 2, 0, 0));
+                    let data = self.gl_buffers.get(&buf_handle).cloned().unwrap_or_default();
+                    let stride_elems = if stride > 0 { stride / 4 } else { size };
+                    let color = self
+                        .gl_uniforms
+                        .values()
+                        .last()
+                        .map(|(r, g, b, a)| {
+                            let ch = |x: f32| (x.clamp(0.0, 1.0) * 255.0) as u32;
+                            (ch(*a) << 24) | (ch(*r) << 16) | (ch(*g) << 8) | ch(*b)
+                        })
+                        .unwrap_or(0xFFFF_FFFF);
+                    let mut pts: Vec<(f32, f32)> = Vec::new();
+                    for i in 0..count.max(0) as usize {
+                        let base = offset / 4 + i * stride_elems;
+                        if base + 1 < data.len() {
+                            pts.push((data[base], data[base + 1]));
+                        }
+                    }
+                    if mode == 0 {
+                        for (x, y) in pts {
+                            self.draw_ops.push(DrawOp::Circle {
+                                cx: x, cy: y, r: self.gl_point_size / 2.0,
+                                color, style: 0, stroke_width: 1.0,
+                            });
+                        }
+                    } else if !pts.is_empty() {
+                        self.draw_ops.push(DrawOp::Path { pts, color, style: 0, stroke_width: 1.0 });
+                    }
+                    return Ok(Value::Void);
+                }
+                _ => {}
+            }
+        }
+
         // org.json: a modelled JSON tree per heap object (see JsonValue).
         // Apps parse bridge messages with it — Wynk's postMessage handler
         // branches on has("inset") / has("media") / has("open") — so a
@@ -6377,6 +7596,40 @@ fn obj(&self, r: u32) -> Option<&Object> {
                         self.heap[heap_idx].value = Some(Value::Int(ord));
                         self.heap[heap_idx].elems =
                             Some(vec![name_ref, Value::Int(ord)]);
+                    }
+                }
+                return Ok(Value::Void);
+            }
+            if class == "java/lang/Thread" {
+                if let Some(recv) = args.first().map(|v| v.as_ref()) {
+                    if self.obj(recv).is_some() {
+                        if let Some(t) = args.get(1).filter(|v| v.as_ref() != 0).cloned() {
+                            self.heap[recv as usize]
+                                .fields
+                                .insert("thread:target".into(), t);
+                        }
+                    }
+                }
+                return Ok(Value::Void);
+            }
+            if (class == "android/graphics/Rect" || class == "android/graphics/RectF")
+                && args.len() >= 5
+            {
+                if let Some(recv) = args.first().map(|v| v.as_ref()) {
+                    if self.obj(recv).is_some() {
+                        for (i, part) in ["left", "top", "right", "bottom"].iter().enumerate() {
+                            if let Some(v) = args.get(1 + i).cloned() {
+                                for key in [
+                                    format!("rect:{part}"),
+                                    format!("{}.{}", cdot, part),
+                                    format!("L{};:{part}", class.replace('/', "/")),
+                                ] {
+                                    self.heap[recv as usize]
+                                        .fields
+                                        .insert(key, v.clone());
+                                }
+                            }
+                        }
                     }
                 }
                 return Ok(Value::Void);

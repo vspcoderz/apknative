@@ -50,6 +50,7 @@ cargo build --release
 ./target/release/apknative run app.apk                       # run an APK (launcher Activity, exits)
 ./target/release/apknative run app.apk --simulate-page       # + drive its WebViewClient callbacks
 ./target/release/apknative live app.apk                      # LIVE: interactive browser window, app keeps running
+./target/release/apknative play app.apk                      # play a Canvas game: frames + touch -> PNG
 ./target/release/apknative screenshot app.apk out.png        # run it and render its WebView to a PNG
 ./target/release/apknative                                   # bare invocation opens the GUI
 ./target/release/apknative app.apk                           # GUI with this APK pre-selected
@@ -99,6 +100,29 @@ Note what's app-controlled here: the URL, the user-agent (the APK appends `WYNKA
 Any APK works with `live`: WebView apps get the interactive window; every other app gets its full Activity lifecycle executed by the interpreter (logs, toasts, preferences, `startActivity` calls reported). Plain dex programs with a `main` run to completion. `run` remains the one-shot version — it executes the lifecycle once and exits by design, and now says so (with the `live`/`gui` follow-up command) whenever the app had a WebView.
 
 Scripted/headless live sessions (same machinery, no window): `--headless --duration-ms N --eval "document.title"`. `.apks` bundles (APK sets from APKMirror et al.) are accepted by every command — base plus splits load as one app.
+
+## Games (`play`)
+
+`apknative play <apk>` runs a game frame by frame: game-loop threads and
+`Handler.post*` queues get bounded interpreter slices, the app's `onDraw`
+is called into a recording Canvas (draw ops, not pixels), touch input can
+be scripted (`--touch X,Y@FRAME`), and the final frame is rasterized to a
+PNG. Pure-Java Canvas games play for real — the bundled test game
+(`testdata/game/`, see `testdata/play_test.sh`) bounces a ball on a
+background thread and moves it to your touch. The GUI **Play** button runs
+the same loop in-window at 60fps with live mouse input.
+
+<p align="center">
+  <img src="gui-play.png" alt="Canvas test game playing in the apknative GUI" width="860">
+</p>
+
+GLSurfaceView games get their renderer pumped (`onSurfaceCreated` /
+`onSurfaceChanged` / `onDrawFrame`) with clear/draw calls recorded — but
+games whose simulation and rendering live in native JNI code (Unity,
+Unreal, Godot, and sand:box's `renderframe()`/`emulationloop()`) cannot
+draw: there is no native-code execution in this runtime. sand:box does
+run its full lifecycle cleanly (8,226 steps); it just can't put particles
+on screen without its `.so`.
 
 ## How it works
 
@@ -162,6 +186,8 @@ Environment: `APKNATIVE_BROWSER` (browser path for screenshots), `APKNATIVE_MAX_
 | Compose composition (slot table, CompositionLocals, snapshots) | running |
 | Compose rendering (node capture → measure → layout → raster) | not started |
 | WebView apps (capture → native Chromium render) | working |
+| Canvas games (frame loop + recorded draw ops + touch) | working (GUI Play + CLI `play`) |
+| GLSurfaceView games (renderer pumped, GL calls recorded) | lifecycle + clear/draw subset; native-rendered games can't draw yet |
 | Android framework shims | partial |
 
 A Compose app's screen composable runs to completion and emits a real node tree, but there is no measure/layout/raster yet — so Compose apps produce no pixels. WebView apps produce screenshots today (above). The long pole is the framework itself (~50,000 classes: `Activity`, `Context`, Binder IPC, `resources.arsc`, themes…); reimplementing it is a different project from reimplementing the bytecode, and apknative does the bytecode side.

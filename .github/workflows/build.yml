@@ -55,6 +55,9 @@ jobs:
       - name: End-to-end APK launch test (testdata/run_apk_test.sh)
         run: ./testdata/run_apk_test.sh
 
+      - name: Canvas game play test (testdata/play_test.sh)
+        run: ./testdata/play_test.sh
+
       - name: Upload binary
         if: always()
         uses: actions/upload-artifact@v4

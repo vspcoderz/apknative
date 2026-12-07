@@ -2,6 +2,7 @@ mod axml;
 mod browser;
 mod dex;
 mod gui;
+mod render;
 mod runtime;
 mod verify;
 mod zip;
@@ -20,6 +21,8 @@ USAGE:
   apknative <app.apk>                      open the window with this APK selected
   apknative gui [app.apk]                  open a window to add and run APKs
   apknative run <file.apk|classes.dex> [--entry <Class.method>] [--simulate-page]
+  apknative play <file.apk> [--frames 30] [--width 412] [--height 915]
+                      [--touch X,Y@FRAME]... [--out out.png] [--budget N]
   apknative live <file.apk> [--headless] [--duration-ms N] [--eval JS]...
                       [--width 412] [--height 915] [--browser <path>] [--url <url>]
   apknative screenshot <file.apk> [out.png] [--width 412] [--height 915]
@@ -49,6 +52,13 @@ NOTES:
   --eval) runs the same session scripted, for tests. Any APK works: WebView
   apps get the live page, and every app gets its Activity lifecycle, logs,
   toasts and prefs run by the interpreter.
+
+  `play` runs a game/view app frame by frame (game-loop threads get
+  interpreter slices, Handler posts drain, the app's onDraw is called into
+  a recording Canvas) and rasterizes the last frame to a PNG. Pure-Java
+  Canvas games play for real, touch included; GLSurfaceView games get
+  their renderer pumped (recorded clears/draws model what we can); games
+  whose rendering lives in native code can't draw yet.
 
   An .apks bundle (APK set) is accepted by every command: its base plus every
   split APK's DEX files are loaded as one app.
@@ -92,6 +102,7 @@ fn main() -> ExitCode {
     let result = match argv[1].as_str() {
         "run" => cmd_run(&argv[2], &argv[3..]),
         "live" => cmd_live(&argv[2], &argv[3..]),
+        "play" => cmd_play(&argv[2], &argv[3..]),
         "screenshot" => cmd_screenshot(&argv[2], &argv[3..]),
         "manifest" => cmd_manifest(&argv[2]),
         "info" => cmd_info(&argv[2]),
@@ -495,6 +506,151 @@ fn cmd_live(path: &str, rest: &[String]) -> Result<(), String> {
     };
     let title = browser::live(&req, &mut rt)?;
     println!("apknative-live: session ended (title: {title})");
+    Ok(())
+}
+
+/// First app class defining onCreate (for bare DEX inputs with no manifest).
+fn find_activity_class(rt: &Runtime) -> Option<String> {
+    for dex in &rt.dexes {
+        for cd in &dex.classes {
+            let name = dex.class_name(cd.class_idx);
+            if name.starts_with("android/")
+                || name.starts_with("androidx/")
+                || name.starts_with("java/")
+                || name.starts_with("kotlin/")
+            {
+                continue;
+            }
+            if let Ok(data) = dex.class_data(cd.class_data_off) {
+                let has_oncreate = data
+                    .direct_methods
+                    .iter()
+                    .chain(data.virtual_methods.iter())
+                    .any(|em| {
+                        dex.string(dex.methods[em.method_idx as usize].name) == "onCreate"
+                    });
+                if has_oncreate {
+                    return Some(name.replace('/', "."));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// `play`: pump the app's frame loop (thread/Handler slices + onDraw into
+/// a recording Canvas, GL renderer callbacks for GLSurfaceView apps) and
+/// rasterize the final frame to a PNG.
+fn cmd_play(path: &str, rest: &[String]) -> Result<(), String> {
+    let mut frames: u32 = 30;
+    let mut width: i32 = 412;
+    let mut height: i32 = 915;
+    let mut budget: u64 = 150_000;
+    let mut out: Option<String> = None;
+    let mut touches: Vec<(u32, f32, f32, i32)> = Vec::new(); // (frame, x, y, action)
+    let mut entry: Option<String> = None;
+    let mut i = 0;
+    while i < rest.len() {
+        let flag = rest[i].as_str();
+        let take = |i: &mut usize| -> Result<String, String> {
+            let v = rest
+                .get(*i + 1)
+                .cloned()
+                .ok_or_else(|| format!("missing value for `{flag}`"))?;
+            *i += 2;
+            Ok(v)
+        };
+        match flag {
+            "--frames" => frames = take(&mut i)?.parse().map_err(|_| "--frames expects a number")?,
+            "--width" => width = take(&mut i)?.parse().map_err(|_| "--width expects a number")?,
+            "--height" => height = take(&mut i)?.parse().map_err(|_| "--height expects a number")?,
+            "--budget" => budget = take(&mut i)?.parse().map_err(|_| "--budget expects a number")?,
+            "--out" | "-o" => out = Some(take(&mut i)?),
+            "--entry" => entry = Some(take(&mut i)?),
+            "--touch" => {
+                let spec = take(&mut i)?;
+                // X,Y[@FRAME[:ACTION]] — action 0=down 1=up 2=move
+                let (main, frame_no, action) = match spec.split_once('@') {
+                    Some((m, f)) => {
+                        let mut it = f.split(':');
+                        let fr: u32 = it.next().unwrap_or("0").parse().unwrap_or(0);
+                        let ac: i32 = it.next().unwrap_or("0").parse().unwrap_or(0);
+                        (m.to_string(), fr, ac)
+                    }
+                    None => (spec.clone(), 0, 0),
+                };
+                let mut xy = main.split(',');
+                let x: f32 = xy.next().unwrap_or("0").parse().map_err(|_| "--touch expects X,Y[@FRAME]")?;
+                let y: f32 = xy.next().unwrap_or("0").parse().map_err(|_| "--touch expects X,Y[@FRAME]")?;
+                touches.push((frame_no, x, y, action));
+            }
+            other => return Err(format!("unknown flag `{other}`")),
+        }
+    }
+
+    let (mut rt, src) = load_runtime(path)?;
+    let activity = entry
+        .filter(|e| !e.is_empty())
+        .or_else(|| launcher_activity_of(&src).ok())
+        .or_else(|| find_activity_class(&rt))
+        .ok_or("no launcher activity, --entry, or onCreate class found")?;
+    println!("no main(); launching Activity: {activity}");
+    let t0 = std::time::Instant::now();
+    rt.run_activity(&activity)?;
+    let Some(view) = rt.playable_view() else {
+        return Err(
+            "no playable view found: this app has no Canvas custom view to draw              (GL/native-rendered games run their lifecycle but cannot draw yet)"
+                .into(),
+        );
+    };
+    let view_name = rt
+        .obj(view)
+        .map(|o| rt.dexes[o.dex].class_name(o.class_idx).to_string())
+        .unwrap_or_default();
+    println!("apknative-play: drawing {view_name} at {width}x{height}");
+    let mut ops: Vec<runtime::DrawOp> = Vec::new();
+    for f in 0..frames {
+        for &(tf, x, y, action) in &touches {
+            if tf == f {
+                rt.dispatch_touch(x, y, action);
+            }
+        }
+        ops = rt.frame(width, height, budget);
+        if f % 10 == 0 || f + 1 == frames {
+            println!("apknative-play: frame {f}: {} draw op(s)", ops.len());
+        }
+    }
+    let bg = ops.iter().find_map(|op| match op {
+        runtime::DrawOp::Color(c) => Some((*c >> 16) as u8),
+        _ => None,
+    });
+    let bg = match ops.first() {
+        Some(runtime::DrawOp::Color(c)) => (((*c >> 16) & 0xff) as u8, ((*c >> 8) & 0xff) as u8, (*c & 0xff) as u8),
+        _ => {
+            let _ = bg;
+            (18, 18, 18)
+        }
+    };
+    if ops.is_empty() {
+        println!("apknative-play: no draw operations recorded \u{2014} this app renders in native code, which cannot draw here yet");
+    }
+    let img = render::render_ops(&ops, width.max(1) as u32, height.max(1) as u32, bg);
+    let stem = std::path::Path::new(path)
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "app".into());
+    let out_path = std::path::PathBuf::from(out.unwrap_or_else(|| format!("{stem}-play.png")));
+    img.save(&out_path)
+        .map_err(|e| format!("{}: {e}", out_path.display()))?;
+    println!(
+        "apknative-play: saved {} ({}x{}, {} ops, {:?}, {} steps)",
+        out_path.display(),
+        width,
+        height,
+        ops.len(),
+        t0.elapsed(),
+        rt.steps_executed()
+    );
     Ok(())
 }
 

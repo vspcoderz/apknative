@@ -83,6 +83,15 @@ fn apk_details(path: &PathBuf) -> Vec<(String, String)> {
     out
 }
 
+/// An in-process game session: the runtime lives in the GUI process so
+/// frames and touch events pump without a child process in between.
+struct PlaySession {
+    rt: crate::runtime::Runtime,
+    frames: u64,
+    started: Instant,
+    down: bool,
+}
+
 #[derive(Default)]
 struct Gui {
     path_input: String,
@@ -103,6 +112,7 @@ struct Gui {
     info_for: Option<PathBuf>,
     info: Vec<(String, String)>,
     has_screenshot: bool,
+    play: Option<PlaySession>,
 }
 
 impl Gui {
@@ -140,6 +150,62 @@ impl Gui {
     /// browser to `<apk-stem>-screenshot.png` next to the APK.
     fn screenshot_selected(&mut self) {
         self.spawn_for_selected(1);
+    }
+
+    /// Start an in-process Play session for the selected APK.
+    fn start_play(&mut self) {
+        let Some(path) = self.selected_path() else {
+            return;
+        };
+        self.log.clear();
+        self.log.push(format!("> play {}", path.display()));
+        let path_str = path.to_string_lossy().into_owned();
+        let loaded = crate::load_runtime(&path_str);
+        let (mut rt, src) = match loaded {
+            Ok(v) => v,
+            Err(e) => {
+                self.log.push(format!("load failed: {e}"));
+                return;
+            }
+        };
+        let activity = crate::launcher_activity_of(&src)
+            .ok()
+            .or_else(|| crate::find_activity_class(&rt));
+        let Some(activity) = activity else {
+            self.log.push("no launcher activity found".into());
+            return;
+        };
+        self.log.push(format!("launching {activity}"));
+        if let Err(e) = rt.run_activity(&activity) {
+            self.log.push(format!("activity failed: {e}"));
+            return;
+        }
+        match rt.playable_view() {
+            Some(view) => {
+                let name = rt
+                    .obj(view)
+                    .map(|o| rt.dexes[o.dex].class_name(o.class_idx).to_string())
+                    .unwrap_or_default();
+                self.log.push(format!("playing {name} — click/touch the game area"));
+                self.play = Some(PlaySession {
+                    rt,
+                    frames: 0,
+                    started: Instant::now(),
+                    down: false,
+                });
+            }
+            None => {
+                self.log.push(
+                    "no playable Canvas view (native/GL rendering unavailable)".into(),
+                );
+            }
+        }
+    }
+
+    fn stop_play(&mut self) {
+        if self.play.take().is_some() {
+            self.log.push("play stopped".into());
+        }
     }
 
     fn spawn_for_selected(&mut self, mode: u8) {
@@ -283,6 +349,121 @@ impl Gui {
         }
     }
 
+    /// Pump one frame of the play session and paint its draw ops.
+    fn draw_game(&mut self, ui: &mut egui::Ui) {
+        use crate::runtime::DrawOp;
+        let ops = match &mut self.play {
+            Some(sess) => {
+                let ops = sess.rt.frame(412, 915, 150_000);
+                sess.frames += 1;
+                ops
+            }
+            None => return,
+        };
+        let (rect, _resp) =
+            ui.allocate_exact_size(ui.available_size(), egui::Sense::click_and_drag());
+        let painter = ui.painter_at(rect);
+        painter.rect_filled(rect, 0.0, egui::Color32::from_rgb(18, 18, 24));
+        let scale = (rect.width() / 412.0).min(rect.height() / 915.0);
+        let origin = rect.center() - egui::vec2(412.0 * scale / 2.0, 915.0 * scale / 2.0);
+        let tf = |x: f32, y: f32| origin + egui::vec2(x * scale, y * scale);
+        let col = |c: u32| {
+            egui::Color32::from_rgba_unmultiplied(
+                ((c >> 16) & 0xff) as u8,
+                ((c >> 8) & 0xff) as u8,
+                (c & 0xff) as u8,
+                ((c >> 24) & 0xff) as u8,
+            )
+        };
+        for op in &ops {
+            match *op {
+                DrawOp::Color(c) => {
+                    painter.rect_filled(
+                        egui::Rect::from_two_pos(tf(0.0, 0.0), tf(412.0, 915.0)),
+                        0.0,
+                        col(c),
+                    );
+                }
+                DrawOp::Rect { x1, y1, x2, y2, color, style, stroke_width } => {
+                    let r = egui::Rect::from_two_pos(tf(x1, y1), tf(x2, y2));
+                    if style == 1 {
+                        let st = egui::Stroke::new(stroke_width * scale, col(color));
+                        let (a, b, cc, d) = (r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom());
+                        for seg in [(a, b), (b, cc), (cc, d), (d, a)] {
+                            painter.line_segment([seg.0, seg.1], st);
+                        }
+                    } else {
+                        painter.rect_filled(r, 0.0, col(color));
+                    }
+                }
+                DrawOp::Circle { cx, cy, r, color, style, stroke_width } => {
+                    let c = tf(cx, cy);
+                    if style == 1 {
+                        painter.circle_stroke(
+                            c,
+                            r * scale,
+                            egui::Stroke::new(stroke_width * scale, col(color)),
+                        );
+                    } else {
+                        painter.circle_filled(c, r * scale, col(color));
+                    }
+                }
+                DrawOp::Line { x1, y1, x2, y2, color, stroke_width } => {
+                    painter.line_segment(
+                        [tf(x1, y1), tf(x2, y2)],
+                        egui::Stroke::new(stroke_width * scale, col(color)),
+                    );
+                }
+                DrawOp::Text { x, y, ref text, color, size } => {
+                    painter.text(
+                        tf(x, y),
+                        egui::Align2::LEFT_BOTTOM,
+                        text,
+                        egui::FontId::proportional(size * scale),
+                        col(color),
+                    );
+                }
+                DrawOp::Path { ref pts, color, style, stroke_width } => {
+                    let v: Vec<egui::Pos2> = pts.iter().map(|(x, y)| tf(*x, *y)).collect();
+                    if style == 0 && v.len() >= 3 {
+                        painter.add(egui::Shape::convex_polygon(
+                            v.clone(),
+                            col(color),
+                            egui::Stroke::NONE,
+                        ));
+                    }
+                    let st = egui::Stroke::new(stroke_width * scale, col(color));
+                    for w in v.windows(2) {
+                        painter.line_segment([w[0], w[1]], st);
+                    }
+                }
+                DrawOp::Bitmap { x, y, w, h, color } => {
+                    let r = egui::Rect::from_two_pos(tf(x, y), tf(x + w, y + h));
+                    let st = egui::Stroke::new(1.0, col(color));
+                    painter.rect_stroke(r, 0.0, st, egui::StrokeKind::Inside);
+                }
+            }
+        }
+        // Pointer -> touch dispatch for the playable view.
+        let (pos, down_now) = ui.input(|i| (i.pointer.interact_pos(), i.pointer.primary_down()));
+        if let (Some(pos), Some(sess)) = (pos, &mut self.play) {
+            if rect.contains(pos) {
+                let vx = (pos.x - origin.x) / scale;
+                let vy = (pos.y - origin.y) / scale;
+                if down_now && !sess.down {
+                    sess.rt.dispatch_touch(vx, vy, 0);
+                    sess.down = true;
+                } else if down_now && sess.down {
+                    sess.rt.dispatch_touch(vx, vy, 2);
+                } else if !down_now && sess.down {
+                    sess.rt.dispatch_touch(vx, vy, 1);
+                    sess.down = false;
+                }
+            }
+        }
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(16));
+    }
+
     fn refresh_info(&mut self) {
         if let Some(p) = self.selected_path() {
             self.info_for = Some(p.clone());
@@ -380,7 +561,19 @@ impl eframe::App for Gui {
 
         egui::Panel::bottom("actions").show(ui, |ui| {
             ui.horizontal(|ui| {
-                let can_run = self.selected.is_some() && !self.running();
+                let can_run = self.selected.is_some() && !self.running() && self.play.is_none();
+                if self.play.is_some() {
+                    if ui.button("Stop game").clicked() {
+                        self.stop_play();
+                    }
+                } else {
+                    let play_btn = ui
+                        .add_enabled(can_run, egui::Button::new("Play"))
+                        .on_hover_text("Play Canvas games in-window (touch/click supported)");
+                    if play_btn.clicked() {
+                        self.start_play();
+                    }
+                }
                 let launch = ui
                     .add_enabled(can_run, egui::Button::new("Launch app"))
                     .on_hover_text("Open a live, interactive window for this app");
@@ -412,7 +605,14 @@ impl eframe::App for Gui {
                     self.log.clear();
                 }
                 ui.separator();
-                if self.running() {
+                if let Some(sess) = &self.play {
+                    let secs = sess.started.elapsed().as_secs_f64().max(0.001);
+                    ui.label(format!(
+                        "playing \u{00b7} {:.0} fps \u{00b7} {} frames",
+                        sess.frames as f64 / secs,
+                        sess.frames
+                    ));
+                } else if self.running() {
                     let what = if self.running_screenshot {
                         "screenshotting…"
                     } else if self.live_running {
@@ -509,6 +709,10 @@ impl eframe::App for Gui {
             });
 
         egui::CentralPanel::default().show(ui, |ui| {
+            if self.play.is_some() {
+                self.draw_game(ui);
+                return;
+            }
             let total = ui.available_height();
             let log_h = (total * 0.52).max(120.0);
             ui.heading("Output");
